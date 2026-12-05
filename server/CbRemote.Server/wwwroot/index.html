@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="dark" />
+  <meta name="theme-color" content="#0a0e13" />
+  <title>CB Remote Desk</title>
+  <link rel="stylesheet" href="/styles.css" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230f1720'/%3E%3Cpath d='M9 11l-4 5 4 5M23 11l4 5-4 5M19 8l-6 16' stroke='%2334d399' stroke-width='2.4' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
+</head>
+<body>
+<div id="app" class="app">
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">&#9672;</span>
+      <div class="brand-text">
+        <strong>CB Remote Desk</strong>
+        <span id="versionLabel" class="muted">remote review console</span>
+      </div>
+    </div>
+
+    <div id="conn" class="conn offline"><span class="conn-dot"></span><span id="connText">未连接</span></div>
+    <div class="topbar-spacer"></div>
+
+    <label class="control">
+      <span>会话</span>
+      <select id="sessionSelect"></select>
+    </label>
+
+    <label class="control">
+      <span>审批模式</span>
+      <select id="modeSelect">
+        <option value="off">关闭（只观察）</option>
+        <option value="risky">仅危险操作</option>
+        <option value="writes">写入 + 危险命令</option>
+        <option value="all">全部写入与命令</option>
+      </select>
+    </label>
+
+    <button id="btnGit" class="btn ghost" title="查看工作区未提交的改动">Git 变更</button>
+    <button id="btnClear" class="btn ghost" title="清空看板事件">清空</button>
+    <button id="btnToken" class="btn ghost" title="更换访问令牌">令牌</button>
+  </header>
+
+  <main class="layout">
+    <section class="pane feed-pane">
+      <div class="pane-head">
+        <h2>活动<span id="eventCount" class="count">0</span></h2>
+        <div id="filters" class="chips">
+          <button class="chip active" data-filter="all">全部</button>
+          <button class="chip" data-filter="write">代码</button>
+          <button class="chip" data-filter="bash">终端</button>
+          <button class="chip" data-filter="approval">审批</button>
+          <button class="chip" data-filter="message">消息</button>
+        </div>
+      </div>
+      <div id="feed" class="feed"></div>
+    </section>
+
+    <section class="pane detail-pane">
+      <div class="pane-head">
+        <div id="tabs" class="tabs">
+          <button class="tab active" data-tab="diff">变更 / 内容</button>
+          <button class="tab" data-tab="output">终端输出</button>
+          <button class="tab" data-tab="raw">原始事件</button>
+        </div>
+        <div id="detailMeta" class="detail-meta"></div>
+      </div>
+      <div id="detail" class="detail"></div>
+    </section>
+
+    <aside class="pane review-pane">
+      <div class="pane-head">
+        <h2>待审批<span id="pendingCount" class="count danger">0</span></h2>
+      </div>
+      <div id="approvals" class="approvals"></div>
+
+      <div class="instruct">
+        <h3>远程意见</h3>
+        <p class="hint">AI 下一次结束回复（或用户下一条消息）时注入回会话。</p>
+        <textarea id="instructText" rows="3" placeholder="例如：先补单元测试再继续；不要写死路径。"></textarea>
+        <div class="instruct-foot">
+          <span id="instructCount" class="muted"></span>
+          <button id="btnInstruct" class="btn primary">发送给 AI</button>
+        </div>
+      </div>
+    </aside>
+  </main>
+</div>
+
+<div id="tokenModal" class="modal" hidden>
+  <div class="modal-card">
+    <h2>输入访问令牌</h2>
+    <p class="muted">令牌在服务启动时打印，也可以查看 <code>data/token.txt</code>。</p>
+    <input id="tokenInput" type="password" autocomplete="off" spellcheck="false" placeholder="access token" />
+    <div class="modal-actions">
+      <span id="tokenError" class="error"></span>
+      <button id="btnTokenSave" class="btn primary">连接</button>
+    </div>
+  </div>
+</div>
+
+<div id="toasts" class="toasts"></div>
+<script src="/app.js" defer></script>
+</body>
+</html>
