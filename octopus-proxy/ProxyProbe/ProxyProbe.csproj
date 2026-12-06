@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- 测试用「设备」：完全走 Octopus 自己的客户端栈，验证代理是不是真的 host。 -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>ProxyProbe</AssemblyName>
+    <RootNamespace>ProxyProbe</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\Octopus-1.0.3026\src\Octopus.Remote.Client\Octopus.Remote.Client.csproj" />
+    <ProjectReference Include="..\..\Octopus-1.0.3026\src\Octopus.Remote\Octopus.Remote.csproj" />
+  </ItemGroup>
+
+</Project>

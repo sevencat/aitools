@@ -1,0 +1,39 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    CodeBuddy Desk：一个窗口，管本机所有 CodeBuddy IDE 实例，并把它们作为 Octopus 的 host 暴露出去。
+
+    目标框架用 net11.0，这样能同时：
+      - 引用 Octopus.Remote / Octopus.Remote.Host（它们自己就是 net11.0）
+      - 引用 Aprillz.MewUI（net10.0 资产，向 net11.0 兼容）
+  -->
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>CodeBuddyDesk</AssemblyName>
+    <RootNamespace>CodeBuddyDesk</RootNamespace>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <NoWarn>$(NoWarn);CS1591;CA1416;IL2026;IL3050;CS8618</NoWarn>
+    <EnableDefaultItems>true</EnableDefaultItems>
+  </PropertyGroup>
+
+  <!--
+    只引用 Direct2D 后端，而不是 Aprillz.MewUI 元包。
+    元包会把全部平台宿主（Win32 / X11 / macOS）和全部渲染后端（Direct2D / GDI / MewVG）都拉进来；
+    Direct2D 的依赖链是 Backend.Direct2D → Platform.Win32 → Core，正好是我们要的最小集合。
+    （Program.cs 里相应改用 Direct2DBackend.Register()。）
+  -->
+  <ItemGroup>
+    <PackageReference Include="Aprillz.MewUI.Backend.Direct2D" Version="0.22.1" />
+  </ItemGroup>
+
+  <!-- Octopus 的 host 侧：配对、安全通道、帧、方法分派都用它自己的实现。 -->
+  <ItemGroup>
+    <ProjectReference Include="..\..\Octopus-1.0.3026\src\Octopus.Remote.Host\Octopus.Remote.Host.csproj" />
+    <ProjectReference Include="..\..\Octopus-1.0.3026\src\Octopus.Remote\Octopus.Remote.csproj" />
+  </ItemGroup>
+
+</Project>

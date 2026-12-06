@@ -4,6 +4,13 @@
 
 基于 **CodeBuddy Hooks 双向拦截**：Hook 脚本在本地把工具调用上报到服务器并**阻塞等待**远程决定，服务器把决定（`allow` / `deny` / `ask`）写回 Hook，由 CodeBuddy 执行。
 
+> 另有两个独立项目：
+> - `octopus-bridge/`：按 Octopus（本仓库 `Octopus-1.0.3026/`）的信号协议把 CodeBuddy 事件送出去，用于接入它的生态与远程。见 [`octopus-bridge/README.md`](octopus-bridge/README.md)。
+> - `ide-bridge/` + `octopus-proxy/`：直接对接 CodeBuddy IDE 的本地 bridge，并作为 Octopus 的 host 把对话/审批接进 Octopus 客户端。见 [`octopus-proxy/README.md`](octopus-proxy/README.md)、[`docs/octopus-host-proxy.md`](docs/octopus-host-proxy.md)。
+> - `codebuddy-desk/`：**最终形态**——一个 MewUI 窗口程序，同时管多个 IDE 实例，并内嵌 Octopus host。见 [`codebuddy-desk/README.md`](codebuddy-desk/README.md)。
+>
+> 三者可同时使用，互不干扰。
+
 ```
 ┌─────────────┐   stdin(JSON)   ┌──────────────┐   HTTP    ┌───────────────┐   SSE   ┌──────────┐
 │ CodeBuddy   │ ───────────────>│ cb-hook.mjs  │ ─────────>│ C# 服务端      │ ───────>│ 网页看板  │
@@ -27,26 +34,29 @@
 dotnet run --project server/CbRemote.Server
 ```
 
-启动横幅会打印面板地址与令牌，例如：
+启动横幅会打印面板地址、令牌与数据目录，例如：
 
 ```
-  面板地址   http://localhost:5170/?token=c2cc...
-  访问令牌   c2cc...
+  面板地址   http://localhost:5170/?token=96df...
+  访问令牌   96df...
   审批模式   risky
+  数据目录   C:\Users\<你>\.cb-remote\data
 ```
 
 默认监听 `0.0.0.0:5170`，同局域网手机/另一台电脑用 `http://<本机IP>:5170/?token=...` 即可远程查看。
 
+数据和令牌默认放在 **`~/.cb-remote/data`**，所以 `dotnet run`、直接跑 `bin/.../CbRemote.Server.exe`、发布后跑 exe 都共用同一份令牌，不会因为启动目录不同而换出一串新的。
+
 ### 2. 给目标项目装 Hook
 
-首次使用先让服务端生成令牌（`data/token.txt`），然后：
+首次使用先让服务端生成令牌（`~/.cb-remote/data/token.txt`），然后：
 
 ```powershell
-# 给当前仓库装
+# 给当前仓库装（自动读取 ~/.cb-remote/data/token.txt 或 ~/.cb-remote/token）
 .\hooks\install.ps1 -Target .
 
-# 给别的项目装，并把令牌一起写进去
-.\hooks\install.ps1 -Target F:\code\my-project -ServerUrl http://192.168.1.20:5170 -TokenFile .\data\token.txt
+# 给别的项目装，并显式指定令牌文件
+.\hooks\install.ps1 -Target F:\code\my-project -ServerUrl http://192.168.1.20:5170 -TokenFile "$env:USERPROFILE\.cb-remote\data\token.txt"
 
 # 卸载
 .\hooks\install.ps1 -Target . -Remove
@@ -105,7 +115,7 @@ dotnet run --project server/CbRemote.Server
 {
   "Urls": "http://0.0.0.0:5170",
   "Remote": {
-    "DataDir": "../../data",
+    "DataDir": "~/.cb-remote/data",
     "Mode": "risky",
     "ApprovalWaitSeconds": 150,
     "Token": "",
@@ -117,8 +127,9 @@ dotnet run --project server/CbRemote.Server
 }
 ```
 
-- `Token` 留空时自动生成并写入 `<DataDir>/token.txt`；也可以预置 `~/.cb-remote/token` 让多个项目共用。
-- 数据都落在 `data/`：`events.ndjson`、`approvals.json`、`mode.txt`、`token.txt`（已在 `.gitignore` 中忽略）。
+- `DataDir` 支持 `~` 展开；相对路径按内容根目录解析（不建议，启动目录一变数据就换地方）。
+- `Token` 留空时按 `DataDir/token.txt` → `~/.cb-remote/token` 的顺序查找，命中就回写到这两处；都没有才生成新的。Hook 也读 `~/.cb-remote/token`，所以两边自动一致。
+- 数据都在 `~/.cb-remote/data`：`events.ndjson`、`approvals.json`、`mode.txt`、`token.txt`。
 
 Hook 侧环境变量：
 
@@ -129,7 +140,24 @@ Hook 侧环境变量：
 | `CB_REMOTE_DISABLE` | — | `1` 彻底停用 |
 | `CB_REMOTE_APPROVAL_TIMEOUT_MS` | `170000` | 等待远程审批 |
 | `CB_REMOTE_TIMEOUT_MS` | `8000` | 普通上报超时 |
-| `CB_REMOTE_DEBUG` | — | `1` 写 `data/hook.log` |
+| `CB_REMOTE_DEBUG` | — | `1` 写 `hooks/../data/hook.log` |
+
+## 常见问题
+
+**浏览器显示"找不到与以下网址对应的网页"（HTTP 404）**
+服务端在跑，但没找到 `wwwroot`。常见于直接运行 `bin/.../CbRemote.Server.exe` 而又没带上静态文件（旧版 csproj 不会把 `wwwroot` 复制到 bin，现已修正）。确认运行时列出 `root: 200`：
+
+```powershell
+Invoke-WebRequest http://127.0.0.1:5170/ -UseBasicParsing | Select-Object StatusCode
+```
+
+仍失败就重新 `dotnet build`，或改用 `dotnet run --project server/CbRemote.Server`。
+
+**访问后跳令牌弹窗 / 401**
+服务端与 Hook 用的令牌不是同一串。看服务端横幅里的"访问令牌"，或读 `~/.cb-remote/data/token.txt`，粘贴进弹窗；再对目标项目重跑一次 `.\hooks\install.ps1 -Target <项目>` 让 Hook 同步。
+
+**改代码后页面没变**
+静态资源带 `no-store`，正常刷新即可；浏览器缓存可用 Ctrl+F5。
 
 ## 验证
 

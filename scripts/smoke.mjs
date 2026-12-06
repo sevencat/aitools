@@ -9,6 +9,7 @@
 
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -22,18 +23,29 @@ function arg(name, fallback) {
 }
 
 function readToken() {
-  try {
-    return fs.readFileSync(path.join(ROOT, 'data', 'token.txt'), 'utf8').trim();
-  } catch {
-    return '';
+  const candidates = [
+    path.join(os.homedir(), '.cb-remote', 'data', 'token.txt'),
+    path.join(os.homedir(), '.cb-remote', 'token'),
+    path.join(ROOT, 'data', 'token.txt')
+  ];
+
+  for (const file of candidates) {
+    try {
+      const token = fs.readFileSync(file, 'utf8').trim();
+      if (token) return token;
+    } catch {
+      // 继续找下一个。
+    }
   }
+
+  return '';
 }
 
 const base = arg('url', process.env.CB_REMOTE_URL || 'http://127.0.0.1:5170').replace(/\/+$/, '');
 const token = arg('token', process.env.CB_REMOTE_TOKEN || readToken());
 
 if (!token) {
-  console.error('找不到访问令牌：请先启动服务端生成 data/token.txt，或使用 --token 传入。');
+  console.error('找不到访问令牌：请先启动服务端（令牌在 ~/.cb-remote/data/token.txt），或使用 --token 传入。');
   process.exit(2);
 }
 

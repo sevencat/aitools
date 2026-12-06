@@ -10,4 +10,15 @@
     <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
   </PropertyGroup>
 
+  <!--
+    Web SDK 默认只在开发时通过静态资源服务 wwwroot，不会复制到 bin。
+    直接运行 bin 里的 exe（或某些发布方式）时 index.html 会缺失，表现为访问 / 返回 404。
+  -->
+  <ItemGroup>
+    <Content Update="wwwroot\**">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </Content>
+  </ItemGroup>
+
 </Project>

@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    代理：对外冒充 Octopus 的 host（复用 Octopus.Remote / Octopus.Remote.Host 这两个官方库，
+    因此配对、安全通道、帧、压缩、方法分派都是它自己的实现），对内接 CodeBuddy IDE 的本地 bridge。
+
+    只有两件事是本项目写的：
+      1. 把 IDE 的会话/审批翻译成 ACP 消息（CodeBuddyWorkspace）
+      2. 起 host 服务、配对、打印连接信息（Program）
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>Octopus.CodeBuddyProxy</AssemblyName>
+    <RootNamespace>Octopus.CodeBuddyProxy</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\Octopus-1.0.3026\src\Octopus.Remote.Host\Octopus.Remote.Host.csproj" />
+    <ProjectReference Include="..\..\Octopus-1.0.3026\src\Octopus.Remote\Octopus.Remote.csproj" />
+  </ItemGroup>
+
+</Project>

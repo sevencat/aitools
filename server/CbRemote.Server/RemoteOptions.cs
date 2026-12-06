@@ -7,8 +7,11 @@ namespace CbRemote.Server;
 /// </summary>
 public sealed class RemoteOptions
 {
-    /// <summary>数据目录，相对路径按内容根目录解析。</summary>
-    public string DataDir { get; set; } = "data";
+    /// <summary>
+    /// 数据目录。支持 ~ 展开；相对路径按内容根目录解析。
+    /// 默认放在用户目录下，从仓库启动、从 bin 启动、发布后启动都会落到同一份数据与令牌。
+    /// </summary>
+    public string DataDir { get; set; } = "~/.cb-remote/data";
 
     /// <summary>固定访问令牌；留空则自动生成并写入 DataDir/token.txt。</summary>
     public string Token { get; set; } = "";
@@ -37,7 +40,8 @@ public sealed class RemoteOptions
 
     public void Resolve(string contentRoot)
     {
-        ResolvedDataDir = Path.GetFullPath(Path.IsPathRooted(DataDir) ? DataDir : Path.Combine(contentRoot, DataDir));
+        var dir = ExpandHome(DataDir);
+        ResolvedDataDir = Path.GetFullPath(Path.IsPathRooted(dir) ? dir : Path.Combine(contentRoot, dir));
         Directory.CreateDirectory(ResolvedDataDir);
 
         ApprovalWaitSeconds = Math.Clamp(ApprovalWaitSeconds, 10, 900);
@@ -45,6 +49,10 @@ public sealed class RemoteOptions
         ResolvedToken = ResolveToken();
     }
 
+    /// <summary>
+    /// 令牌优先级：配置直填 → 数据目录 → 用户目录共享文件。
+    /// 命中后统一回写到数据目录与 ~/.cb-remote/token，保证 Hook 与任意启动方式拿到同一串。
+    /// </summary>
     private string ResolveToken()
     {
         if (!string.IsNullOrWhiteSpace(Token))
@@ -52,7 +60,13 @@ public sealed class RemoteOptions
             return Token.Trim();
         }
 
-        foreach (var file in new[] { Path.Combine(ResolvedDataDir, "token.txt"), ExpandHome(TokenFile) })
+        var candidates = new List<string>
+        {
+            Path.Combine(ResolvedDataDir, "token.txt"),
+            ExpandHome(TokenFile)
+        };
+
+        foreach (var file in candidates)
         {
             try
             {
@@ -64,17 +78,20 @@ public sealed class RemoteOptions
                 var existing = File.ReadAllText(file).Trim();
                 if (existing.Length >= 16)
                 {
+                    TryWrite(Path.Combine(ResolvedDataDir, "token.txt"), existing);
+                    TryWrite(ExpandHome(TokenFile), existing);
                     return existing;
                 }
             }
             catch
             {
-                // 忽略不可读的令牌文件，继续生成新令牌。
+                // 忽略不可读的令牌文件，继续找下一个。
             }
         }
 
         var created = Convert.ToHexString(RandomNumberGenerator.GetBytes(24)).ToLowerInvariant();
         TryWrite(Path.Combine(ResolvedDataDir, "token.txt"), created);
+        TryWrite(ExpandHome(TokenFile), created);
         return created;
     }
 

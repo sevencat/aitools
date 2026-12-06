@@ -1,0 +1,49 @@
+{
+  // Octopus 的 agent 定义（schema 与 src/Octopus.Agents/Catalog/*.json 一致）。
+  // 放进 Octopus 的 Catalog 目录即可被识别；也可以单独给 standalone hub 做通道白名单。
+  "schema": 1,
+  "id": "codebuddy",
+  "name": "CodeBuddy Code",
+  "homepage": "https://www.codebuddy.ai",
+  "verified": false,
+  "detect": {
+    "executables": ["buddy", "codebuddy"],
+    "versionArgs": ["--version"],
+    "versionRegex": "^(\\d+\\.\\d+\\.\\d+)",
+    "fingerprint": "CodeBuddy"
+  },
+  "capabilities": {
+    // CodeBuddy CLI 的提示词是位置参数；其余开关未在本机核实过，先不声明，避免拼错参数。
+    "prompt": { "mode": "positional" },
+    "extraArgs": true
+  },
+  "signals": {
+    // CodeBuddy 的 hooks 写在 settings.json（项目级 .codebuddy/settings.json 或用户级 ~/.codebuddy/settings.json），
+    // 没有命令行开关可以临时加 hooks，所以这里 attach 为空：由 octopus-bridge/install-hooks.ps1 写入。
+    "attach": [],
+    "channels": {
+      "session-start": { "via": "hook", "event": "SessionStart" },
+      "prompt-submit": { "via": "hook", "event": "UserPromptSubmit" },
+      "pre-tool": { "via": "hook", "event": "PreToolUse", "matcher": "*" },
+      "post-tool": { "via": "hook", "event": "PostToolUse", "matcher": "*" },
+      "stop": { "via": "hook", "event": "Stop" },
+      "session-end": { "via": "hook", "event": "SessionEnd" },
+      "compact": { "via": "hook", "event": "PreCompact" }
+    },
+    "status": {
+      "working": ["prompt-submit", "pre-tool"],
+      "waiting": [],
+      "done": ["stop"],
+      "error": []
+    }
+  },
+  "acp": {
+    // CodeBuddy CLI 支持 ACP；启动参数需实测确认后再填，这里先留空。
+    // 配好后 Octopus 就能用结构化 GUI 打开 CodeBuddy，并沿用自身的远程通道。
+    "mode": "native",
+    "transport": "stdio",
+    "args": [],
+    "dialect": "generic",
+    "note": "启动 ACP 的参数未核实（可能是 `buddy --acp` / `codebuddy acp`），确认后填入 args 即可。"
+  }
+}

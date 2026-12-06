@@ -163,9 +163,18 @@ if ($TokenFile) {
     $token = (Get-Content -LiteralPath $TokenFile -Raw).Trim()
 }
 else {
-    $defaultTokenFile = Join-Path $repoRoot 'data/token.txt'
-    if (Test-Path -LiteralPath $defaultTokenFile) {
-        $token = (Get-Content -LiteralPath $defaultTokenFile -Raw).Trim()
+    # 服务端默认把数据放在 ~/.cb-remote/data；旧版本放在仓库 data/。
+    $candidates = @(
+        (Join-Path $env:USERPROFILE '.cb-remote/data/token.txt'),
+        (Join-Path $env:USERPROFILE '.cb-remote/token'),
+        (Join-Path $repoRoot 'data/token.txt')
+    )
+
+    foreach ($candidate in $candidates) {
+        if (Test-Path -LiteralPath $candidate) {
+            $token = (Get-Content -LiteralPath $candidate -Raw).Trim()
+            if ($token) { break }
+        }
     }
 }
 
@@ -173,7 +182,7 @@ if ($token) {
     Set-Content -LiteralPath (Join-Path $localDir 'token') -Value $token -NoNewline -Encoding ascii
 }
 else {
-    Write-Warning "未找到令牌。请先启动服务端生成 $repoRoot/data/token.txt，或稍后手动写入 $(Join-Path $localDir 'token')。"
+    Write-Warning "未找到令牌。请先启动一次服务端（令牌会写入 ~/.cb-remote/data/token.txt），或稍后手动写入 $(Join-Path $localDir 'token')。"
 }
 
 Save-Json -Value $settings -Path $settingsFile

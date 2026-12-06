@@ -74,7 +74,7 @@ CodeBuddy 通过 stdin 传 JSON、读 stdout/退出码决定行为，字段是 s
 
 字段：`id`(自增)、`sessionId`、`type`、`category`(`write`/`bash`/`approval`/`message`/`session`)、`toolName`、`title`、`summary`、`content`、`filePath`、`diff`、`output`、`body`(原始载荷)、`approvalId`、`additions`、`deletions`、`at`、`cwd`、`host`。
 
-事件追加写入 `data/events.ndjson`，启动时回放最近 3 万行；每会话内存上限由 `MaxEventsPerSession` 控制。
+事件追加写入 `~/.cb-remote/data/events.ndjson`（`Remote:DataDir` 可改），启动时回放最近 3 万行；每会话内存上限由 `MaxEventsPerSession` 控制。
 
 ## 6. 已知限制
 
