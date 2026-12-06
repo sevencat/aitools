@@ -600,9 +600,10 @@ public sealed class DeskWorkspace : IHostWorkspace
                     State = stateChanged ? next : null
                 });
             }
-            catch (Exception)
+            catch (Exception error)
             {
-                // 下一轮再试。
+                // 下一轮再试；但要留下痕迹，否则手机会「看起来连着但不动」，无从排查。
+                AppLog.Error("acp-poll", error, $"pid={_pid} conv={_conversationId}");
             }
             finally
             {

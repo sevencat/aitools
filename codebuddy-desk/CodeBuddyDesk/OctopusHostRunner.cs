@@ -28,6 +28,8 @@ public sealed class OctopusHostRunner : IAsyncDisposable
     private Task? _watch;
     private RelaySession? _relaySession;
     private RelayHostLink? _relayLink;
+    private CancellationTokenSource? _relayCts;
+    private Task? _relayKeepFresh;
 
     public OctopusHostRunner(DeskModel model, Func<int, IdeConnection?> connectionOf, DeskSettings settings, int port)
     {
@@ -109,6 +111,7 @@ public sealed class OctopusHostRunner : IAsyncDisposable
 
         var lanPort = host.LanPort ?? _port;
         _model.SetHost($"已启动 · ws://127.0.0.1:{lanPort} · 设备 {_identity.Id}", lanPort, _identity.Id);
+        AppLog.Info("host", $"已启动 port={lanPort} device={_identity.Id} name={HostName}");
 
         _watch = Task.Run(async () =>
         {
@@ -133,9 +136,10 @@ public sealed class OctopusHostRunner : IAsyncDisposable
                         PendingDeviceId = "";
                     }
                 }
-                catch (Exception)
+                catch (Exception error)
                 {
-                    // host 停了就结束。
+                    // host 停了就结束。但要留下证据，否则只会看到「客户端数不再更新」。
+                    AppLog.Error("host-watch", error);
                 }
 
                 await Task.Delay(1000).ConfigureAwait(false);
@@ -146,10 +150,41 @@ public sealed class OctopusHostRunner : IAsyncDisposable
     // ------------------------------------------------------------------ 中继
 
     /// <summary>
+    /// 自动连接用：这台机器现在能不能不经人工确认就上中继。
+    /// 满足其一即可——配置了访问密钥（自建中继），或者本地已有登录态。
+    /// 都不满足就返回 false，交给用户手动点「连中继」走设备码流程。
+    /// </summary>
+    public async Task<bool> CanAutoConnectRelayAsync()
+    {
+        if (!string.IsNullOrWhiteSpace(_settings.RelayAccessKey)) return true;
+
+        var url = string.IsNullOrWhiteSpace(_settings.RelayUrl) ? DefaultRelayUrl : _settings.RelayUrl;
+
+        try
+        {
+            var probe = new RelaySession(
+                () => url,
+                new RelaySessionFile(Path.Combine(_stateDirectory, "relay-session.json")),
+                () => Task.FromResult(_identity!));
+
+            return await probe.IsUsableAsync().ConfigureAwait(false);
+        }
+        catch (Exception error)
+        {
+            AppLog.Error("relay-probe", error, "读取中继登录态失败");
+            return false;
+        }
+    }
+
+    /// <summary>
     /// 把 host 注册到中继服务器，手机端登录同一账号后就能按设备 id 连进来。
     /// 第一次要在这台电脑上确认一次登录（浏览器里输入验证码），之后令牌自动续期。
     /// </summary>
-    public async Task ConnectRelayAsync(string? relayUrl = null, CancellationToken cancellationToken = default)
+    /// <param name="autoOnly">
+    /// true：只走「无需人工」的路径——没有登录态就放弃，绝不发起设备码登录。
+    /// 自动启动用它，避免一开机就弹出一个等着人确认的登录框。
+    /// </param>
+    public async Task ConnectRelayAsync(string? relayUrl = null, CancellationToken cancellationToken = default, bool autoOnly = false)
     {
         if (_host is null) throw new InvalidOperationException("先启动 host 再连中继。");
 
@@ -158,7 +193,7 @@ public sealed class OctopusHostRunner : IAsyncDisposable
 
         try
         {
-            await ConnectRelayCoreAsync(relayUrl, cancellationToken).ConfigureAwait(false);
+            await ConnectRelayCoreAsync(relayUrl, cancellationToken, autoOnly).ConfigureAwait(false);
         }
         finally
         {
@@ -168,10 +203,10 @@ public sealed class OctopusHostRunner : IAsyncDisposable
 
     private int _relayBusy;
 
-    private async Task ConnectRelayCoreAsync(string? relayUrl, CancellationToken cancellationToken)
+    private async Task ConnectRelayCoreAsync(string? relayUrl, CancellationToken cancellationToken, bool autoOnly)
     {
         var url = string.IsNullOrWhiteSpace(relayUrl)
-            ? (string.IsNullOrWhiteSpace(RelayUrl) ? DefaultRelayUrl : RelayUrl)
+            ? (string.IsNullOrWhiteSpace(_settings.RelayUrl) ? DefaultRelayUrl : _settings.RelayUrl)
             : relayUrl.Trim();
 
         RelayUrl = url;
@@ -179,70 +214,183 @@ public sealed class OctopusHostRunner : IAsyncDisposable
         RelaySignInUrl = null;
         RelaySignInCode = null;
 
-        _relaySession = null;
-        _relaySession = new RelaySession(
+        // 先停掉旧连接：两个 RelayHostLink 同时注册同一个设备 id，服务端会把先到的判成「被顶替」。
+        await StopRelayAsync().ConfigureAwait(false);
+
+        var session = new RelaySession(
             () => RelayUrl,
             new RelaySessionFile(Path.Combine(_stateDirectory, "relay-session.json")),
             () => Task.FromResult(_identity!));
 
+        _relaySession = session;
+
         try
         {
-            await _relaySession.LoadAsync().ConfigureAwait(false);
+            await session.LoadAsync().ConfigureAwait(false);
 
-            if (!await _relaySession.IsUsableAsync().ConfigureAwait(false))
+            if (!await session.IsUsableAsync().ConfigureAwait(false))
             {
-                // 设备码登录：把验证地址与验证码交给界面，等用户在浏览器里确认。
-                var login = await _relaySession.BeginSignInAsync(HostName, cancellationToken).ConfigureAwait(false);
-
-                RelaySignInUrl = login.VerificationUriComplete.ToString();
-                RelaySignInCode = login.UserCode;
-                RelayStatus = $"等待登录确认：{login.UserCode}";
-
-                var result = await _relaySession.CompleteSignInAsync(login, cancellationToken).ConfigureAwait(false);
-
-                RelaySignInUrl = null;
-                RelaySignInCode = null;
-
-                if (result != RelaySignInResult.SignedIn)
+                if (autoOnly && string.IsNullOrWhiteSpace(_settings.RelayAccessKey))
                 {
-                    RelayStatus = "登录未完成：" + result;
+                    // 自动启动只能无人工完成：没有登录态就安静退出，等用户自己点「连中继」。
+                    RelayStatus = "未登录（点「连中继」登录后即可自动连）";
+                    AppLog.Info("relay-auto", "没有可用的登录态，跳过自动连接");
                     return;
                 }
 
-                RelayStatus = "已登录 " + (_relaySession.Account?.Name ?? "");
+                if (!string.IsNullOrWhiteSpace(_settings.RelayAccessKey))
+                {
+                    // 自建中继：访问密钥直接换令牌，不需要浏览器。
+                    RelayStatus = "用访问密钥登录…";
+                    await session.SignInWithKeyAsync(_settings.RelayAccessKey, HostName, cancellationToken).ConfigureAwait(false);
+                }
+                else
+                {
+                    // 官方中继：设备码登录，把验证地址与验证码交给界面，等用户在浏览器里确认。
+                    var login = await session.BeginSignInAsync(HostName, cancellationToken).ConfigureAwait(false);
+
+                    RelaySignInUrl = login.VerificationUriComplete.ToString();
+                    RelaySignInCode = login.UserCode;
+                    RelayStatus = $"等待登录确认：{login.UserCode}";
+
+                    var result = await session.CompleteSignInAsync(login, cancellationToken).ConfigureAwait(false);
+
+                    RelaySignInUrl = null;
+                    RelaySignInCode = null;
+
+                    if (result != RelaySignInResult.SignedIn)
+                    {
+                        RelayStatus = "登录未完成：" + result;
+                        return;
+                    }
+                }
             }
 
-            var account = _relaySession.Account;
-            RelayStatus = $"已登录 {(account is null ? "" : account.Name + " <" + account.Email + ">")}".Trim();
+            var account = session.Account;
+            RelayStatus = account is null
+                ? "已登录"
+                : $"已登录 {account.Name} <{account.Email}>";
 
-            _relayLink = new RelayHostLink(
-                (fresh, ct) => _relaySession.GetAsync(fresh, ct),
+            var link = new RelayHostLink(
+                (fresh, ct) => session.GetAsync(fresh, ct),
                 _identity!,
                 () => HostName,
-                transport => _host.ServeAsync(transport));
+                transport => _host!.ServeAsync(transport));
 
-            _relayLink.Changed += () =>
+            RelayStatus = "注册中…";
+
+            link.Changed += OnRelayLinkChanged;
+
+            _relayLink = link;
+            link.Start();
+
+            // 刷新令牌 30 天不用会作废；官方也是每 12 小时问一次。
+            _relayCts = new CancellationTokenSource();
+            var keepFreshToken = _relayCts.Token;
+
+            _relayKeepFresh = Task.Run(async () =>
             {
-                RelayStatus = _relayLink.State switch
+                try
                 {
-                    RelayLinkState.Online => "已上线，手机可连",
-                    RelayLinkState.Connecting => "连接中…",
-                    _ => "失败：" + (_relayLink.Error ?? "未知原因")
-                };
-            };
+                    await session.KeepFreshAsync(TimeSpan.FromHours(12), keepFreshToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    // 退出时取消，正常结束。
+                }
+                catch (Exception error)
+                {
+                    AppLog.Error("relay-keepfresh", error, "中继令牌续期循环异常退出");
+                }
+            });
 
-            _relayLink.Start();
+            AppLog.Info("relay", $"已登录并开始注册 url={url} device={DeviceId}");
         }
         catch (Exception error)
         {
+            // 自动模式下「未登录」是预期结果，不该显示成失败，更不该写 ERROR 日志。
+            if (autoOnly && IsNotSignedIn(error))
+            {
+                RelayStatus = "未登录（点「连中继」登录一次）";
+                AppLog.Info("relay-auto", "未登录，跳过自动连接");
+                return;
+            }
+
             RelayStatus = "中继失败：" + error.Message;
+            AppLog.Error("relay-connect", error, $"url={url} 访问密钥={(!string.IsNullOrWhiteSpace(_settings.RelayAccessKey) ? "有" : "无")}");
         }
+    }
+
+    /// <summary>是否是「没登录」这一类错误：官方中继在不带令牌时就是这么拒的。</summary>
+    private static bool IsNotSignedIn(Exception error) =>
+        error.Message.Contains("not signed in", StringComparison.OrdinalIgnoreCase)
+        || error.Message.Contains("Unauthorized", StringComparison.OrdinalIgnoreCase)
+        || error is RelayException { Failure: RelayFailure.Unauthorized };
+
+    private void OnRelayLinkChanged()
+    {
+        var link = _relayLink;
+        if (link is null) return;
+
+        RelayStatus = link.State switch
+        {
+            RelayLinkState.Online => "已上线，手机可连",
+            RelayLinkState.Connecting => "连接中…",
+            _ => "失败：" + (link.Error ?? "未知原因")
+        };
+
+        // 上线后配对链接里才会带 octopus-relay://，让界面把二维码/链接重新取一次。
+        if (link.State == RelayLinkState.Online) _ = Task.Run(RefreshPairingLinkSafe);
+    }
+
+    private void RefreshPairingLinkSafe()
+    {
+        try { RefreshPairingLink(); }
+        catch (Exception) { /* 配额内的重试，失败下次再取 */ }
+    }
+
+    /// <summary>断掉中继（保留登录态，下次直接复用）。</summary>
+    public async Task StopRelayAsync()
+    {
+        if (_relayCts is not null)
+        {
+            try { _relayCts.Cancel(); } catch (ObjectDisposedException) { }
+            _relayCts.Dispose();
+            _relayCts = null;
+        }
+
+        if (_relayKeepFresh is not null)
+        {
+            try { await _relayKeepFresh.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false); }
+            catch (Exception) { }
+
+            _relayKeepFresh = null;
+        }
+
+        if (_relayLink is not null)
+        {
+            _relayLink.Changed -= OnRelayLinkChanged;
+
+            try { await _relayLink.DisposeAsync().ConfigureAwait(false); }
+            catch (Exception) { }
+
+            _relayLink = null;
+        }
+
+        RelayStatus = "未连接";
     }
 
     /// <summary>中继上线后给用户的连接信息（手机端按设备 id 找到这台机器）。</summary>
     public string RelaySummary => _relayLink is null
         ? RelayStatus
         : $"{RelayStatus} · {RelayUrl} · 设备 {DeviceId}";
+
+    /// <summary>
+    /// 手机端跨网络中继地址：<c>octopus-relay://&lt;设备 id&gt;</c>。没上线时为空。
+    /// 手机端拿到它就能连，不依赖任何局域网地址。
+    /// </summary>
+    public string RelayAddress =>
+        RelayOnline && DeviceId.Length == 26 ? "octopus-relay://" + DeviceId : "";
 
     // ------------------------------------------------------------------ 配对链接与二维码
 
@@ -265,7 +413,8 @@ public sealed class OctopusHostRunner : IAsyncDisposable
         var addresses = new List<string>(LanAddresses());
 
         // 中继方式要排在前面：手机不在同一局域网时只有它能连。
-        if (RelayOnline) addresses.Insert(0, "octopus-relay://" + DeviceId);
+        // 用常量前缀拼，与 RemoteHostConnections.RelayAddress 的形式完全一致。
+        if (RelayAddress is { Length: > 0 } relay) addresses.Insert(0, relay);
 
         var link = _host.CreatePairingLink(addresses);
 
@@ -379,13 +528,8 @@ public sealed class OctopusHostRunner : IAsyncDisposable
             try { await _watch.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false); } catch (Exception) { }
         }
 
-        if (_relayLink is not null)
-        {
-            await _relayLink.DisposeAsync().ConfigureAwait(false);
-            _relayLink = null;
-        }
+        await StopRelayAsync().ConfigureAwait(false);
 
-        _relaySession = null;
         _relaySession = null;
 
         if (_host is not null)

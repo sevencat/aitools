@@ -64,6 +64,9 @@ public sealed class IdeConnection : IAsyncDisposable
                 // 连接超时也会抛 OperationCanceledException，必须能和上面区分开，否则永远不重试。
                 IsConnected = false;
                 _model.MarkConnected(_instance, false, error.Message);
+
+                // 断线是常态（IDE 关了、重启了），记 info 级别即可；但要有痕迹，否则排查时一片空白。
+                AppLog.Error($"ide-connect[{_instance.Pid}]", error, $"cwd={_instance.Cwd}");
             }
             finally
             {

@@ -18,7 +18,14 @@
     <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
     <NoWarn>$(NoWarn);CS1591;CA1416;IL2026;IL3050;CS8618</NoWarn>
     <EnableDefaultItems>true</EnableDefaultItems>
+    <!-- exe 文件本身与任务栏/资源管理器的图标：CodeBuddy 标识 + 右下角「远程」徽标。 -->
+    <ApplicationIcon>Assets\app.ico</ApplicationIcon>
   </PropertyGroup>
+
+  <ItemGroup>
+    <!-- 窗口图标从资源里取（ApplicationIcon 只作用于 exe 文件本身）。 -->
+    <EmbeddedResource Include="Assets\app.ico" LogicalName="app.ico" />
+  </ItemGroup>
 
   <!--
     只引用 Direct2D 后端，而不是 Aprillz.MewUI 元包。

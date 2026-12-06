@@ -1,4 +1,4 @@
-﻿using Aprillz.MewUI;
+using Aprillz.MewUI;
 using Aprillz.MewUI.Controls;
 
 namespace CodeBuddyDesk;
@@ -18,7 +18,7 @@ public sealed class DeskWindow
     private readonly OctopusHostRunner _host;
     private readonly Label _hostLine = new Label().Text("Octopus：未启动");
     private readonly Button _hostButton = new Button().Content("启动 Octopus");
-    private readonly Button _relayButton = new Button().Content("连中继（手机可连）");
+    private readonly Button _relayButton = new Button().Content("连中继");
     private readonly Button _qrButton = new Button().Content("手机扫码配对");
     private readonly Label _relayLine = new Label().Text("中继：未连接");
     private readonly StackPanel _pairing = new StackPanel().Spacing(4);
@@ -43,54 +43,130 @@ public sealed class DeskWindow
         _settings = new DeskSettings(AppPaths.StateDirectory);
 
         _host = new OctopusHostRunner(model, ConnectionFor, _settings, 47800);
-        _hostButton.OnClick(() => _ = ToggleHostAsync());
-        _relayButton.OnClick(() => _ = ConnectRelayAsync());
-        _qrButton.OnClick(() => _ = ShowQrDialogAsync());
+
+        // 一律走 AppLog.Run：按钮回调里 _ = XxxAsync() 抛出的异常没人接，以前会直接崩掉进程。
+        _hostButton.OnClick(() => AppLog.Run("toggle-host", ToggleHostAsync));
+        _relayButton.OnClick(() => AppLog.Run("connect-relay", ConnectRelayAsync));
+        _qrButton.OnClick(() => AppLog.Run("show-qr", ShowQrDialogAsync));
 
         _nameHint.Text(AppPaths.Description);
     }
 
     public Window Build()
     {
-        // 顶部工具栏：一行横向排开，服务器与手机端看到的标识也放在这里，可直接改。
+        // 手机竖屏那种尺寸：窄、高，输入框贴底，中间消息区自动撑满剩余空间。
         _nameBox.Text(_settings.DisplayName);
 
+        _hostButton.Content(_host.IsRunning ? "停止主机" : "启动主机");
+        _relayButton.Content("连中继");
+
+        // 用 WrapPanel：窗口再窄也只是换行，不会把按钮挤没。
         _toolbar = new StackPanel()
             .Orientation(Orientation.Horizontal)
-            .Spacing(8)
+            .Spacing(6)
             .Children(
-                new Button().Content("刷新实例").OnClick(RefreshInstances),
+                new Button().Content("刷新").OnClick(RefreshInstances),
                 _hostButton,
                 _relayButton,
                 _qrButton,
-                new Label().Text("标识"),
-                _nameBox,
-                new Button().Content("保存").OnClick(SaveIdentity),
-                new Button().Content("打开配置目录").OnClick(OpenConfigDirectory),
-                new Button().Content("退出").OnClick(Application.Shutdown));
-
-        var toolbar = _toolbar;
+                new Button().Content("更多").OnClick(ShowMoreMenu));
 
         var statusBar = new StackPanel()
-            .Spacing(6)
+            .Spacing(4)
             .Children(_status, _hostLine, _relayLine, _nameHint, _pairing);
 
-        var root = new StackPanel()
-            .Spacing(8)
-            .Children(
-                toolbar,
-                statusBar,
-                _tabs);
+        var root = new DockPanel().Spacing(8);
+        root.LastChildFill = true;
+
+        var toolbar = _toolbar;
+        var statusPanel = statusBar;
+        var tabs = _tabs;
+
+        DockPanel.SetDock(toolbar, Dock.Top);
+        DockPanel.SetDock(statusPanel, Dock.Top);
+
+        // 标签页作为最后一个子元素吃掉剩余高度，输入框在每页底部贴底。
+        root.Children(toolbar, statusPanel, tabs);
 
         var window = new Window()
             .Title("CodeBuddy Desk")
-            .Resizable(1340, 900)
-            .Padding(12)
+            .Resizable(430, 880)
+            .Padding(10)
             .Content(root);
+
+        window.Icon = LoadAppIcon();
 
         window.Loaded += Start;
         _owner = window;
         return window;
+    }
+
+    /// <summary>窗口图标：嵌在程序里的 app.ico（同一份也作为 exe 图标）。</summary>
+    private static IconSource? LoadAppIcon()
+    {
+        try
+        {
+            return IconSource.FromResource(typeof(DeskWindow).Assembly, "app.ico");
+        }
+        catch (Exception)
+        {
+            return null;   // 没有图标也能跑。
+        }
+    }
+
+    /// <summary>「更多」：不常用的设置都收在这里，主界面只留常用按钮。</summary>
+    private void ShowMoreMenu()
+    {
+        var dialog = new Window()
+            .Title("更多")
+            .Fixed(420, 360)
+            .Padding(16);
+
+        var panel = new StackPanel()
+            .Spacing(8)
+            .Children(
+                new Label().Text("标识（服务器与手机端看到的名字）").Bold(),
+                _nameBox,
+                new StackPanel()
+                    .Orientation(Orientation.Horizontal)
+                    .Spacing(6)
+                    .Children(
+                        new Button().Content("保存标识").OnClick(() =>
+                        {
+                            SaveIdentity();
+                            dialog.Close();
+                        }),
+                        new Button().Content("中继设置").OnClick(() =>
+                        {
+                            dialog.Close();
+                            ShowRelaySettings();
+                        })),
+                new StackPanel()
+                    .Orientation(Orientation.Horizontal)
+                    .Spacing(6)
+                    .Children(
+                        new Button().Content("配置目录").OnClick(OpenConfigDirectory),
+                        new Button().Content("退出").OnClick(Application.Shutdown)),
+                new Label().Text("启动时自动开主机并连中继").Bold(),
+                new StackPanel()
+                    .Orientation(Orientation.Horizontal)
+                    .Spacing(6)
+                    .Children(
+                        new Button().Content(_settings.AutoStart ? "当前：开（点此关闭）" : "当前：关（点此开启）")
+                            .OnClick(() =>
+                            {
+                                _settings.SetAutoStart(!_settings.AutoStart);
+                                _nameHint.Text(_settings.AutoStart
+                                    ? "已开启：下次启动自动开主机并连中继"
+                                    : "已关闭：启动后需手动点「启动主机」与「连中继」");
+                                dialog.Close();
+                                SafeRefresh();
+                            })),
+                new Label().Text("自动连中继只在已登录或配置了访问密钥时生效，不会弹登录框。"),
+                new Label().Text(AppPaths.Description));
+
+        dialog.Content(new ScrollViewer().Content(panel));
+        dialog.Show();
     }
 
     /// <summary>保存标识：立刻生效（下一次握手与二维码都用新名字）。</summary>
@@ -127,55 +203,130 @@ public sealed class DeskWindow
     {
         RefreshInstances();
 
-        var timer = new DispatcherTimer().IntervalMs(250).OnTick(Refresh);
+        var timer = new DispatcherTimer().IntervalMs(250).OnTick(SafeRefresh);
         timer.Start();
+
+        if (_settings.AutoStart) AppLog.Run("auto-start", AutoStartHostAsync);
+    }
+
+    /// <summary>
+    /// 启动时自动开主机，能自动连就顺带连中继。
+    /// 「能自动连」= 有访问密钥，或本地已有中继登录态；否则宁可留个提示也不弹登录框——
+    /// 开机就跳出个等确认的浏览器窗口是很讨厌的。
+    /// </summary>
+    private async Task AutoStartHostAsync()
+    {
+        try
+        {
+            if (!_host.IsRunning) await ToggleHostAsync();
+            if (!_host.IsRunning) return;
+
+            if (_host.RelayOnline) return;
+
+            if (!await _host.CanAutoConnectRelayAsync())
+            {
+                _relayLine.Text("中继：未登录（点「连中继」登录一次，之后启动会自动连）");
+                AppLog.Info("auto-start", "中继需要人工登录，未自动连接");
+                SafeRefresh();
+                return;
+            }
+
+            AppLog.Info("auto-start", "自动连接中继");
+
+            // 没有任何等待人工的环节，直接在当前线程跑完即可。
+            await _host.ConnectRelayAsync(autoOnly: true);
+            SafeRefresh();
+        }
+        catch (Exception error)
+        {
+            AppLog.Error("auto-start", error);
+        }
+    }
+
+    /// <summary>
+    /// 定时器每 250ms 调一次界面刷新，任何一次抛异常都会顺着 UI 线程冒到主循环。
+    /// 这里兜住并记日志：一次刷新失败不该让窗口消失。
+    /// </summary>
+    private void SafeRefresh()
+    {
+        try
+        {
+            Refresh();
+        }
+        catch (Exception error)
+        {
+            AppLog.Error("refresh", error, "定时刷新界面失败");
+        }
     }
 
     private void RefreshInstances()
     {
         foreach (var connection in _connections)
         {
-            _ = connection.DisposeAsync();
+            // 即发即忘的 Dispose 也会抛（管道已关闭等），必须单个兜住，否则一个实例拖垮整轮刷新。
+            AppLog.Run("dispose-connection", async () => await connection.DisposeAsync());
         }
 
         _connections.Clear();
 
-        foreach (var instance in IdeInstanceScanner.ScanAlive())
+        try
         {
-            var connection = new IdeConnection(instance, _model);
-            connection.Start();
-            _connections.Add(connection);
+            foreach (var instance in IdeInstanceScanner.ScanAlive())
+            {
+                var connection = new IdeConnection(instance, _model);
+                connection.Start();
+                _connections.Add(connection);
+            }
+        }
+        catch (Exception error)
+        {
+            AppLog.Error("scan", error, "扫描 IDE 实例失败");
         }
 
         _renderedRevision = -1;
-        Refresh();
+        SafeRefresh();
     }
 
     // ------------------------------------------------------------------ 刷新界面
 
     private void Refresh()
     {
+        // 中继与 host 的状态变化不改 model 的 revision，所以这几行放在 revision 判断之前，
+        // 否则「等待登录确认 / 已上线」要等到下一次数据变化才显示出来。
+        RefreshHostAndRelayLines();
+
         var snapshot = _model.Snapshot();
 
         if (snapshot.Revision == _renderedRevision) return;
         _renderedRevision = snapshot.Revision;
 
-        _status.Text($"实例 {snapshot.Instances.Count} · 客户端 {snapshot.Clients} · Host {snapshot.HostStatus}");
-        _hostLine.Text(_host.IsRunning
-            ? $"Octopus 已启动 · ws://127.0.0.1:{_host.Port} · 设备 {_host.DeviceId}"
-            : "Octopus：未启动（设备连不上这台电脑）");
-
-        if (!string.IsNullOrEmpty(_host.RelaySignInUrl))
-        {
-            _relayLine.Text($"中继登录：打开 {_host.RelaySignInUrl} 并输入 {_host.RelaySignInCode}");
-        }
-        else
-        {
-            _relayLine.Text(_host.IsRunning ? "中继：" + _host.RelaySummary : "中继：先启动 Octopus");
-        }
+        _status.Text($"实例 {snapshot.Instances.Count} · 客户端 {snapshot.Clients}");
 
         RebuildPairing();
         SyncTabs(snapshot);
+    }
+
+    private void RefreshHostAndRelayLines()
+    {
+        // 窄窗口里一行能放的字很少，状态行只留结论，细节在二维码/更多里。
+        _hostLine.Text(_host.IsRunning
+            ? $"主机：运行中 · 端口 {_host.Port}"
+            : "主机：未启动");
+
+        if (!string.IsNullOrEmpty(_host.RelaySignInUrl))
+        {
+            _relayLine.Text($"中继登录：浏览器里输入 {_host.RelaySignInCode}");
+        }
+        else if (_host.RelayOnline)
+        {
+            _relayLine.Text("中继：已上线（手机可连）");
+        }
+        else
+        {
+            _relayLine.Text(_host.IsRunning ? "中继：" + _host.RelayStatus : "中继：先启动主机");
+        }
+
+        _relayButton.Content(_host.RelayOnline ? "断开中继" : "连中继");
     }
 
     /// <summary>有设备在等配对时，显示六位码与「允许」按钮。</summary>
@@ -230,33 +381,49 @@ public sealed class DeskWindow
     private InstanceTab CreateTab(int pid)
     {
         var sessionList = new StackPanel().Spacing(3);
+
+        // 会话列表在手机上不该抢空间：限高后可滚。
+        var sessionScroll = new ScrollViewer().Height(96).Content(sessionList);
+
         var messageList = new StackPanel().Spacing(8);
-        var messageScroll = new ScrollViewer().Height(470).Content(messageList);
+        var messageScroll = new ScrollViewer().Content(messageList);
+
         // 会话标题用比正文大一档的字号（全局默认是 14）。
-        var title = new Label().Text("(未选择会话)").FontSize(18).Bold();
+        var title = new Label().Text("(未选择会话)").FontSize(16).Bold();
         var statusLine = new Label().Text("");
+
         var input = new TextBox();
 
         var headerLabel = new Label().Text("IDE").Bold();
         var tab = new InstanceTab(pid, headerLabel, title, statusLine, sessionList, messageList, messageScroll, input);
 
-        var sendRow = new StackPanel()
-            .Orientation(Orientation.Horizontal)
-            .Spacing(8)
+        var inputBar = new StackPanel()
+            .Spacing(6)
             .Children(
-                new Button().Content("发送").OnClick(() => _ = SendAsync(tab)),
-                new Button().Content("停止").OnClick(() => _ = CancelAsync(tab)),
-                input);
+                input,
+                new StackPanel()
+                    .Orientation(Orientation.Horizontal)
+                    .Spacing(6)
+                    .Children(
+                        new Button().Content("发送").OnClick(() => AppLog.Run("send", () => SendAsync(tab))),
+                        new Button().Content("停止").OnClick(() => AppLog.Run("cancel", () => CancelAsync(tab)))));
 
-        var body = new StackPanel()
-            .Spacing(8)
+        var header = new StackPanel()
+            .Spacing(4)
             .Children(
                 statusLine,
                 new Label().Text("会话").Bold(),
-                sessionList,
-                title,
-                messageScroll,
-                sendRow);
+                sessionScroll,
+                title);
+
+        var body = new DockPanel().Spacing(6);
+        body.LastChildFill = true;
+
+        DockPanel.SetDock(header, Dock.Top);
+        DockPanel.SetDock(inputBar, Dock.Bottom);
+
+        // 输入框贴底、消息区吃掉剩余高度（原来固定 470 高，窗口变小就溢出）。
+        body.Children(header, inputBar, messageScroll);
 
         tab.Item = new TabItem { Header = headerLabel, Content = body };
         return tab;
@@ -376,7 +543,7 @@ public sealed class DeskWindow
 
             buttons.Add(new Button()
                 .Content(OptionLabel(option))
-                .OnClick(() => _ = RespondAsync(tab.Pid, conversationId, approval.RequestId, optionId)));
+                .OnClick(() => AppLog.Run("approve", () => RespondAsync(tab.Pid, conversationId, approval.RequestId, optionId))));
         }
 
         row.Add(buttons);
@@ -454,9 +621,21 @@ public sealed class DeskWindow
 
     // ------------------------------------------------------------------ 中继与 host
 
-    /// <summary>连中继：第一次要在浏览器里确认一次登录，之后自动续期。</summary>
+    /// <summary>
+    /// 连中继：手机与这台电脑不在同一局域网时，只能靠它。
+    /// 第一次要登录一次（官方中继用设备码，见 <see cref="ShowRelaySignInDialog"/>），之后令牌自动续期。
+    /// 已经上线时，再点一次是断开。
+    /// </summary>
     private async Task ConnectRelayAsync()
     {
+        if (_host.RelayOnline)
+        {
+            await _host.StopRelayAsync();
+            _relayButton.Content("连中继（手机可连）");
+            Refresh();
+            return;
+        }
+
         if (!_host.IsRunning)
         {
             await ToggleHostAsync();
@@ -465,19 +644,113 @@ public sealed class DeskWindow
 
         _relayButton.Content("中继连接中…");
 
+        var connecting = Task.Run(() => _host.ConnectRelayAsync());
+        string? openedUrl = null;
+
+        // 等设备码出现：一出现就自动打开浏览器，并把码摆在对话框里，免得用户自己去复制。
+        while (!connecting.IsCompleted)
+        {
+            var url = _host.RelaySignInUrl;
+
+            if (!string.IsNullOrEmpty(url) && url != openedUrl)
+            {
+                openedUrl = url;
+                OpenInBrowser(url);
+                ShowRelaySignInDialog(url, _host.RelaySignInCode ?? "");
+            }
+
+            await Task.Delay(250);
+        }
+
         try
         {
-            // 等待浏览器确认可能很久，放后台，界面靠定时刷新显示进度。
-            await Task.Run(() => _host.ConnectRelayAsync());
+            await connecting;
         }
         catch (Exception error)
         {
             _relayLine.Text("中继失败：" + error.Message);
         }
 
-        _relayButton.Content("连中继（手机可连）");
-        _renderedRevision = -1;
         Refresh();
+    }
+
+    /// <summary>中继登录提示：验证码 + 重新打开浏览器的按钮（非模态，不挡主窗口）。</summary>
+    private void ShowRelaySignInDialog(string url, string code)
+    {
+        var dialog = new Window()
+            .Title("中继登录")
+            .Fixed(420, 280)
+            .Padding(16);
+
+        var panel = new StackPanel()
+            .Spacing(10)
+            .Children(
+                new Label().Text("在这台电脑上确认一次登录，用手机端同一个账号。").Bold(),
+                new Label().Text("浏览器里输入下面的验证码（已自动打开浏览器）："),
+                new Label().Text(code).FontSize(28).Bold(),
+                new Label().Text(url),
+                new StackPanel()
+                    .Orientation(Orientation.Horizontal)
+                    .Spacing(8)
+                    .Children(
+                        new Button().Content("再开一次浏览器").OnClick(() => OpenInBrowser(url)),
+                        new Button().Content("关闭").OnClick(() => dialog.Close())));
+
+        dialog.Content(panel);
+        dialog.Show();
+    }
+
+    /// <summary>中继地址与访问密钥（自建中继用；官方中继留空走设备码登录）。</summary>
+    private void ShowRelaySettings()
+    {
+        var urlBox = new TextBox();
+        urlBox.Text = string.IsNullOrWhiteSpace(_settings.RelayUrl) ? OctopusHostRunner.DefaultRelayUrl : _settings.RelayUrl;
+
+        var keyBox = new TextBox();
+        keyBox.Text = _settings.RelayAccessKey;
+
+        var dialog = new Window()
+            .Title("中继设置")
+            .Fixed(420, 340)
+            .Padding(16);
+
+        var panel = new StackPanel()
+            .Spacing(8)
+            .Children(
+                new Label().Text("中继地址").Bold(),
+                urlBox,
+                new Label().Text("访问密钥（自建中继填，官方中继留空）"),
+                keyBox,
+                new StackPanel()
+                    .Orientation(Orientation.Horizontal)
+                    .Spacing(8)
+                    .Children(
+                        new Button().Content("保存").OnClick(() =>
+                        {
+                            _settings.SetRelay(urlBox.Text, keyBox.Text);
+                            _relayLine.Text("中继设置已保存（改地址后重新点「连中继」生效）");
+                            dialog.Close();
+                        }),
+                        new Button().Content("取消").OnClick(() => dialog.Close())));
+
+        dialog.Content(panel);
+        dialog.Show();
+    }
+
+    private void OpenInBrowser(string url)
+    {
+        try
+        {
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = url,
+                UseShellExecute = true
+            });
+        }
+        catch (Exception error)
+        {
+            _relayLine.Text("打不开浏览器：" + error.Message + " · 手动打开 " + url);
+        }
     }
 
     /// <summary>
@@ -494,7 +767,7 @@ public sealed class DeskWindow
 
         var dialog = new Window()
             .Title("手机扫码配对")
-            .Fixed(560, 720)
+            .Fixed(460, 780)
             .Padding(16);
 
         var panel = new StackPanel().Spacing(8);
@@ -581,6 +854,12 @@ public sealed class DeskWindow
 
     public string HostInfo => $"port={_host.Port} device={_host.DeviceId} running={_host.IsRunning}";
 
+    /// <summary>自检用：在 UI 线程上抛一个异常，验证钩子能拦住且程序继续跑。</summary>
+    public void ThrowOnUiThreadForCheck()
+    {
+        Application.Current.Dispatcher.BeginInvoke(() => throw new InvalidOperationException("UI 线程自检异常"));
+    }
+
     /// <summary>自检用：生成配对链接并画一次二维码位图（不开弹窗），返回链接与位图边长。</summary>
     public string ShowQrForCheck()
     {
@@ -595,7 +874,7 @@ public sealed class DeskWindow
     public string? PairingLink => _host.PairingLinkText;
 
     /// <summary>自检用：真的把二维码弹窗打开一次，确认 ShowDialog 能跑通。</summary>
-    public void ShowQrDialogForCheck() => _ = ShowQrDialogAsync();
+    public void ShowQrDialogForCheck() => AppLog.Run("show-qr-check", ShowQrDialogAsync);
 
     /// <summary>自检用：dump 所有消息文本，检查有没有 \uXXXX 转义残留。</summary>
     public string DumpMessages(int maxChars)
@@ -619,7 +898,12 @@ public sealed class DeskWindow
         return builder.ToString();
     }
 
-    public string RelayInfo => $"url={_host.RelayUrl} online={_host.RelayOnline} status={_host.RelayStatus} err={_host.RelayError} signin={_host.RelaySignInUrl} code={_host.RelaySignInCode}";
+    public string RelayInfo => $"url={_host.RelayUrl} online={_host.RelayOnline} status={_host.RelayStatus} err={_host.RelayError} signin={_host.RelaySignInUrl} code={_host.RelaySignInCode} addr={_host.RelayAddress}";
+
+    public bool AutoStartEnabled => _settings.AutoStart;
+
+    /// <summary>自检用：是否有可用的中继登录态（不触发浏览器）。</summary>
+    public Task<bool> CanAutoRelayAsync() => _host.CanAutoConnectRelayAsync();
 
     /// <summary>自检用：界面是否真的按数据渲染出了标签页与消息。</summary>
     public string Describe()
@@ -644,13 +928,25 @@ public sealed class DeskWindow
                       $"pending={(conversation?.Pending.Count ?? 0)}");
         }
 
-        lines.Add($"toolbar.orientation={_toolbar.Orientation}");
+        lines.Add($"toolbar.orientation={_toolbar.Orientation} children={_toolbar.Children.Count}");
+        lines.Add($"toolbar.bounds={Fmt(_toolbar.Bounds)} desired={Fmt(_toolbar.DesiredSize)}");
+
+        if (_owner is not null) lines.Add($"window.size={_owner.Bounds.Width:0}x{_owner.Bounds.Height:0}");
+
+        foreach (var (pid, tab) in _tabByPid)
+        {
+            lines.Add($"tab[{pid}].messageArea={Fmt(tab.MessageScroll.Bounds)} desired={Fmt(tab.MessageScroll.DesiredSize)}");
+        }
 
         var metrics = ThemeManager.DefaultMetrics;
         lines.Add($"theme.fontSize={metrics.FontSize} small={metrics.FontSizeSmall} baseHeight={metrics.BaseControlHeight}");
 
         return string.Join(Environment.NewLine, lines);
     }
+
+    private static string Fmt(Size size) => $"{size.Width:0}x{size.Height:0}";
+
+    private static string Fmt(Rect rect) => $"{rect.Width:0}x{rect.Height:0}@{rect.X:0},{rect.Y:0}";
 
     private static string Shorten(string text, int max)
     {

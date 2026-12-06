@@ -38,6 +38,25 @@ public sealed class DeskSettings
 
     public string DisplayName { get; private set; }
 
+    /// <summary>中继地址；空串表示用官方 <c>https://octoterm.si</c>。自建中继时填自己的。</summary>
+    public string RelayUrl { get; private set; } = "";
+
+    /// <summary>
+    /// 自建中继的访问密钥（Access Key）。填了就直接用它登录，不走浏览器设备码那一步；
+    /// 留空则用设备码登录（官方中继只支持这种方式）。
+    /// </summary>
+    public string RelayAccessKey { get; private set; } = "";
+
+    /// <summary>启动时自动开主机并连中继（缺省开）。</summary>
+    public bool AutoStart { get; private set; } = true;
+
+    /// <summary>切换「启动时自动开主机 + 连中继」。</summary>
+    public void SetAutoStart(bool enabled)
+    {
+        AutoStart = enabled;
+        Save();
+    }
+
     /// <summary>改名字：空串回落到缺省值，超长按 64 字节截断。返回最终生效的名字。</summary>
     public string Rename(string? name)
     {
@@ -86,12 +105,44 @@ public sealed class DeskSettings
 
             using var document = JsonDocument.Parse(File.ReadAllText(_file));
 
-            if (document.RootElement.TryGetProperty("displayName", out var node) &&
-                node.ValueKind == JsonValueKind.String)
+            var root = document.RootElement;
+            var missingAutoStart = !root.TryGetProperty("autoStart", out _);
+
+            if (root.TryGetProperty("relayUrl", out var relayUrl) && relayUrl.ValueKind == JsonValueKind.String)
             {
-                var saved = (node.GetString() ?? "").Trim();
-                if (saved.Length > 0) return Clamp(saved);
+                RelayUrl = (relayUrl.GetString() ?? "").Trim();
             }
+
+            if (root.TryGetProperty("relayAccessKey", out var accessKey) && accessKey.ValueKind == JsonValueKind.String)
+            {
+                RelayAccessKey = (accessKey.GetString() ?? "").Trim();
+            }
+
+            if (root.TryGetProperty("autoStart", out var autoStart))
+            {
+                // 缺省 true：旧配置文件里没有这个键时保持自动启动。
+                AutoStart = autoStart.ValueKind != JsonValueKind.False;
+            }
+
+            string result;
+
+            if (root.TryGetProperty("displayName", out var node) &&
+                node.ValueKind == JsonValueKind.String &&
+                (node.GetString() ?? "").Trim() is { Length: > 0 } saved)
+            {
+                result = Clamp(saved);
+            }
+            else
+            {
+                result = DefaultDisplayName;
+            }
+
+            DisplayName = result;
+
+            // 旧配置文件缺 autoStart 键：补写一次，让 settings.json 始终是完整的当前形态。
+            if (missingAutoStart) Save();
+
+            return result;
         }
         catch (Exception)
         {
@@ -106,12 +157,29 @@ public sealed class DeskSettings
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(_file)!);
-            File.WriteAllText(_file, JsonSerializer.Serialize(new { displayName = DisplayName }, Json));
+
+            var payload = new
+            {
+                displayName = DisplayName,
+                relayUrl = RelayUrl,
+                relayAccessKey = RelayAccessKey,
+                autoStart = AutoStart
+            };
+
+            File.WriteAllText(_file, JsonSerializer.Serialize(payload, Json));
         }
         catch (Exception)
         {
             // 存不下来也不影响本次运行。
         }
+    }
+
+    /// <summary>改中继地址；空串回落到官方地址。与标识一起落盘。</summary>
+    public void SetRelay(string? relayUrl, string? accessKey)
+    {
+        RelayUrl = string.IsNullOrWhiteSpace(relayUrl) ? "" : relayUrl.Trim();
+        RelayAccessKey = (accessKey ?? "").Trim();
+        Save();
     }
 
     private static string SafeMachineName()

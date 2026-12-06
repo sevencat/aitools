@@ -1,7 +1,114 @@
-﻿using System.Text;
+using System.Text;
 using Aprillz.MewUI;
 using Aprillz.MewUI.Controls;
 using CodeBuddyDesk;
+
+if (args.Contains("--autorelaycheck"))
+{
+    // 自检：给了访问密钥时，判定为「可自动连」，且自动连接绝不发起设备码登录。
+    // 配置必须在建窗口之前写，否则 DeskWindow 构造时读到的还是旧配置。
+    var settingsFile = Path.Combine(AppPaths.StateDirectory, "settings.json");
+
+    try
+    {
+        var backup = File.Exists(settingsFile) ? File.ReadAllText(settingsFile) : "";
+        var probe = new DeskSettings(AppPaths.StateDirectory);
+        probe.SetRelay("https://octoterm.si", "fake-access-key-for-check");
+
+        // 跑完恢复，别把假密钥留在机器上。
+        AppDomain.CurrentDomain.ProcessExit += (_, _) =>
+        {
+            try
+            {
+                if (backup.Length > 0) File.WriteAllText(settingsFile, backup);
+            }
+            catch (Exception)
+            {
+            }
+        };
+    }
+    catch (Exception error)
+    {
+        File.WriteAllText(Path.Combine(AppPaths.StateDirectory, "autorelaycheck.log"), "setup failed: " + error);
+        return;
+    }
+}
+
+if (args.Contains("--logcheck"))
+{
+    // 自检：制造各类异常，确认日志里能拿到类型、消息、调用点与堆栈。
+    var before = File.Exists(AppLog.FilePath) ? new FileInfo(AppLog.FilePath).Length : 0;
+
+    AppLog.Info("logcheck", "开始制造异常");
+
+    // 1. 普通异常
+    try { throw new InvalidOperationException("普通的测试异常"); }
+    catch (Exception error) { AppLog.Error("logcheck-1", error, "带上下文的错误"); }
+
+    // 2. 内部异常链
+    try
+    {
+        try { throw new ArgumentException("最内层"); }
+        catch (Exception inner) { throw new InvalidDataException("中间层", inner); }
+    }
+    catch (Exception error) { AppLog.Error("logcheck-2", error); }
+
+    // 3. 即发即忘的异步异常（以前会被吞掉）
+    AppLog.Run("logcheck-3", async () =>
+    {
+        await Task.Yield();
+        throw new TimeoutException("异步里抛出的");
+    });
+
+    // 4. 分帧文件里确认有内容
+    Thread.Sleep(500);
+
+    var after = new FileInfo(AppLog.FilePath).Length;
+    var text = File.ReadAllText(AppLog.FilePath);
+    var report = new List<string>
+    {
+        $"logFile={AppLog.FilePath}",
+        $"grew={after - before} bytes",
+        $"hasType={text.Contains("InvalidOperationException")}",
+        $"hasMessage={text.Contains("普通的测试异常")}",
+        $"hasContext={text.Contains("带上下文的错误")}",
+        $"hasFileLine={text.Contains(".cs:")}",
+        $"hasStack={text.Contains("   at ") || text.Contains("在 ")}",
+        $"innerChain={text.Contains("最内层") && text.Contains("中间层")}",
+        $"asyncCaptured={text.Contains("异步里抛出的")}"
+    };
+
+    File.WriteAllText(Path.Combine(AppPaths.StateDirectory, "logcheck.log"), string.Join(Environment.NewLine, report));
+    return;
+}
+
+if (args.Contains("--makeicon"))
+{
+    // 生成窗口图标：官方 code.ico 最大帧 + 右下角「远程」徽标。
+    Win32Platform.Register();
+    Direct2DBackend.Register();
+
+    var source = args.SkipWhile(a => a != "--makeicon").Skip(1).FirstOrDefault()
+                 ?? @"E:\program\codebuddy\resources\app\resources\win32\code.ico";
+    var target = Path.Combine(AppPaths.StateDirectory, "app.ico");
+
+    try
+    {
+        IconBuilder.Build(source, target);
+        Console.WriteLine("icon written: " + target);
+
+        // 顺手导出 256 与 32 两帧，便于核对好看不好看。
+        IconBuilder.ExportPng(target, 256, Path.Combine(AppPaths.StateDirectory, "app-256.png"));
+        IconBuilder.ExportPng(target, 32, Path.Combine(AppPaths.StateDirectory, "app-32.png"));
+        Console.WriteLine("previews written");
+    }
+    catch (Exception error)
+    {
+        Console.WriteLine("failed: " + error);
+    }
+
+    return;
+}
 
 if (args.Contains("--probe"))
 {
@@ -130,6 +237,14 @@ if (args.Contains("--identitycheck"))
 Win32Platform.Register();
 Direct2DBackend.Register();
 
+InstallExceptionHooks();
+
+// 决定这次是否允许崩溃自动重启（自检模式、熔断状态下会拒绝）。必须在建窗口之前。
+if (!CrashGuard.OnStartup())
+{
+    AppLog.Info("restart", "已熔断：本次不启用自动重启");
+}
+
 // 整体字号略大：主题度量必须在应用启动前设好，之后所有控件默认都用这套值。
 // 默认是 12/11/14/18/22、控件基线高 28；这里统一 +2，并把基线高加到 32，
 // 否则按钮、输入框的行高会跟不上字号，字被裁掉。
@@ -159,9 +274,209 @@ if (args.Contains("--fontcheck"))
     return;
 }
 
+if (args.Contains("--restartcheck"))
+{
+    // 自检：崩溃计数、熔断、健康重置。不真的重启进程（真重启由 --crashreal 验证）。
+    var log = Path.Combine(AppPaths.StateDirectory, "restartcheck.log");
+    var state = Path.Combine(AppPaths.StateDirectory, "restart-state.json");
+    var lines = new List<string>();
+
+    try
+    {
+        lines.Add($"enabledInCheckMode={CrashGuard.Enabled}（自检模式应为 False）");
+        lines.Add($"tryRestartRefused={!CrashGuard.TryRestart("restartcheck")}（自检模式必须拒绝重启）");
+
+        var now = DateTimeOffset.Now;
+        string State(int crashes, DateTimeOffset at) =>
+            System.Text.Json.JsonSerializer.Serialize(new { Crashes = crashes, FirstCrashAt = at });
+
+        // 5 分钟内已崩 3 次 → 熔断。
+        File.WriteAllText(state, State(3, now));
+        lines.Add($"blockedAfter3={CrashGuard.IsCircuitOpen()}（5 分钟内 3 次应熔断）");
+
+        // 同样的 3 次但发生在窗口之外 → 放行。
+        File.WriteAllText(state, State(3, now.AddMinutes(-30)));
+        lines.Add($"blockedAfterWindow={!CrashGuard.IsCircuitOpen()}（超窗口应放行）");
+
+        // 只崩 1 次 → 放行。
+        File.WriteAllText(state, State(1, now));
+        lines.Add($"blockedAfter1={!CrashGuard.IsCircuitOpen()}（1 次不应熔断）");
+    }
+    catch (Exception error)
+    {
+        lines.Add("[error] " + error);
+    }
+    finally
+    {
+        try { if (File.Exists(state)) File.Delete(state); } catch (Exception) { }
+    }
+
+    File.WriteAllText(log, string.Join(Environment.NewLine, lines));
+    return;
+}
+
 var model = new DeskModel();
 var desk = new DeskWindow(model);
 var window = desk.Build();
+
+if (args.Contains("--healthyreset"))
+{
+    // 自检：稳定运行一段时间后，崩溃计数应自动清零（配合 CBD_HEALTHY_SECONDS 缩短等待）。
+    var log = Path.Combine(AppPaths.StateDirectory, "healthyreset.log");
+    var state = Path.Combine(AppPaths.StateDirectory, "restart-state.json");
+    var lines = new List<string>();
+
+    window.Loaded += async () =>
+    {
+        try
+        {
+            lines.Add($"stateAtStart={File.Exists(state)}");
+
+            // 等到健康定时器触发（环境变量把它缩短了）。
+            for (var i = 0; i < 40 && File.Exists(state); i++) await Task.Delay(250);
+
+            lines.Add($"stateAfterHealthy={File.Exists(state)}（应保持存在，但计数为 0）");
+            lines.Add("content=" + (File.Exists(state) ? File.ReadAllText(state) : "(none)"));
+            lines.Add($"consecutiveCrashes={CrashGuard.ConsecutiveCrashes}（应为 0）");
+        }
+        catch (Exception error)
+        {
+            lines.Add("[error] " + error);
+        }
+
+        File.WriteAllText(log, string.Join(Environment.NewLine, lines));
+        Application.Shutdown();
+    };
+}
+
+if (args.Contains("--crashreal"))
+{
+    // 真实崩溃：抛一个没人接的异常让进程退出，用来验证「崩了会不会被自动拉起」。
+    // 重启出来的新进程带着同样的参数，会再崩一次——正好顺带验证熔断。
+    window.Loaded += async () =>
+    {
+        var log = Path.Combine(AppPaths.StateDirectory, "crashreal.log");
+
+        try
+        {
+            File.AppendAllText(log,
+                $"[{DateTimeOffset.Now:HH:mm:ss.fff}] pid={Environment.ProcessId} 即将崩溃{Environment.NewLine}");
+        }
+        catch (Exception)
+        {
+        }
+
+        await Task.Delay(800);
+
+        // 必须用普通线程：Task.Run 里的异常只会在 GC 时触发 UnobservedTaskException，不会终止进程。
+        new Thread(() => throw new InvalidOperationException("真实崩溃自检")) { IsBackground = false }.Start();
+    };
+}
+
+if (args.Contains("--autostartcheck"))
+{
+    // 自检：启动时是否自动开了主机、中继是否按「能不能无人工连上」正确决策。
+    window.Loaded += async () =>
+    {
+        var log = Path.Combine(AppPaths.StateDirectory, "autostartcheck.log");
+
+        try
+        {
+            // 等自动启动跑完（开机流程最多几秒）。
+            for (var i = 0; i < 40 && !desk.HostInfo.Contains("running=True"); i++) await Task.Delay(250);
+            for (var i = 0; i < 20 && desk.RelayInfo.Contains("status=连接中"); i++) await Task.Delay(250);
+
+            await Task.Delay(1000);
+
+            var canAuto = await desk.CanAutoRelayAsync();
+            var settings = File.ReadAllText(Path.Combine(AppPaths.StateDirectory, "settings.json"));
+
+            File.WriteAllText(log, string.Join(Environment.NewLine,
+                "autoStartEnabled=" + desk.AutoStartEnabled,
+                "settingsHasAutoStart=" + settings.Contains("autoStart"),
+                "host=" + desk.HostInfo,
+                "canAutoRelay=" + canAuto,
+                "relay=" + desk.RelayInfo,
+                "noSignInPrompt=" + !desk.RelayInfo.Contains("signin=https"),
+                "--- 界面 ---",
+                desk.Describe()));
+        }
+        catch (Exception error)
+        {
+            AppLog.Error("autostartcheck", error);
+            File.WriteAllText(log, "failed: " + error);
+        }
+
+        Application.Shutdown();
+    };
+}
+
+if (args.Contains("--autorelaycheck"))
+{
+    window.Loaded += async () =>
+    {
+        var log = Path.Combine(AppPaths.StateDirectory, "autorelaycheck.log");
+
+        try
+        {
+            for (var i = 0; i < 40 && !desk.HostInfo.Contains("running=True"); i++) await Task.Delay(250);
+
+            var canAuto = await desk.CanAutoRelayAsync();
+
+            await Task.Delay(6000);
+
+            var info = desk.RelayInfo;
+
+            File.WriteAllText(log, string.Join(Environment.NewLine,
+                "canAutoRelay=" + canAuto + "（给了访问密钥，应为 True）",
+                "relay=" + info,
+                "noDeviceCodeLogin=" + !info.Contains("signin=https") + "（自动模式不该出现验证地址）",
+                "skippedAsNotSignedIn=" + info.Contains("未登录") + "（有密钥时不该走这条）"));
+        }
+        catch (Exception error)
+        {
+            AppLog.Error("autorelaycheck", error);
+            File.WriteAllText(log, "failed: " + error);
+        }
+
+        Application.Shutdown();
+    };
+}
+
+if (args.Contains("--crashcheck"))
+{
+    // 自检：在 UI 线程抛异常，确认被钩子拦下、写进日志、程序不退出。
+    window.Loaded += async () =>
+    {
+        var log = Path.Combine(AppPaths.StateDirectory, "crashcheck.log");
+
+        try
+        {
+            desk.ShowQrDialogForCheck();
+            await Task.Delay(1500);
+
+            desk.ThrowOnUiThreadForCheck();
+            await Task.Delay(2500);
+
+            // 还能继续刷新就说明没死。
+            var alive = desk.Describe();
+            var text = File.ReadAllText(AppLog.FilePath);
+
+            File.WriteAllText(log, string.Join(Environment.NewLine,
+                "uiCaptured=" + text.Contains("UI 线程自检异常"),
+                "stillAlive=" + (!string.IsNullOrEmpty(alive) && alive.Contains("tabs=")),
+                "--- 摘要 ---",
+                alive));
+        }
+        catch (Exception error)
+        {
+            AppLog.Error("crashcheck", error);
+            File.WriteAllText(log, "crashcheck failed: " + error);
+        }
+
+        Application.Shutdown();
+    };
+}
 
 if (args.Contains("--dumpcheck"))
 {
@@ -182,7 +497,7 @@ if (args.Contains("--dumpcheck"))
         }
         catch (Exception error)
         {
-            Log("dumpcheck", error);
+            AppLog.Error("dumpcheck", error);
         }
 
         Application.Shutdown();
@@ -320,7 +635,7 @@ if (args.Contains("--hostcheck"))
         }
         catch (Exception error)
         {
-            Log("hostcheck", error);
+            AppLog.Error("hostcheck", error);
         }
 
         var timer = new DispatcherTimer().IntervalMs(60000).OnTick(() =>
@@ -354,7 +669,7 @@ if (args.Contains("--uicheck"))
             }
             catch (Exception error)
             {
-                Log("uicheck", error);
+                AppLog.Error("uicheck", error);
             }
 
             Application.Shutdown();
@@ -364,28 +679,61 @@ if (args.Contains("--uicheck"))
     };
 }
 
-AppDomain.CurrentDomain.UnhandledException += (_, e) => Log("unhandled", e.ExceptionObject as Exception);
-
 try
 {
     Application.Run(window);
+
+    // 主循环正常结束（关窗口 / 主动退出）——这不是崩溃，清计数。
+    CrashGuard.OnCleanExit();
 }
 catch (Exception error)
 {
-    Log("run", error);
+    AppLog.Fatal("run", error, "Application.Run 抛出的异常（主循环已退出）");
+
+    // 这里拦不住进程终止才怪，先重启再往外抛，让退出码仍然是非 0。
+    CrashGuard.TryRestart("run");
     throw;
 }
 
-static void Log(string stage, Exception? error)
+/// <summary>
+/// 三个异常入口全覆盖，缺一个就会漏掉一类「偶发崩溃」：
+///   DispatcherUnhandledException —— UI 线程/定时器抛出的（原来完全没有，是最常见的崩溃来源）；
+///   UnobservedTaskException      —— 即发即忘的 Task 里抛出的，GC 时才浮出水面；
+///   UnhandledException           —— 其它线程，进程即将终止，只能尽量留痕。
+/// </summary>
+static void InstallExceptionHooks()
 {
     try
     {
-        var text = $"[{DateTimeOffset.Now:HH:mm:ss}] {stage}{Environment.NewLine}{error}";
-        File.AppendAllText(Path.Combine(AppPaths.StateDirectory, "crash.log"), text + Environment.NewLine + Environment.NewLine);
+        System.Threading.Tasks.TaskScheduler.UnobservedTaskException += (_, e) =>
+        {
+            // 标记已观察，否则 .NET Framework 时代会直接终止进程；.NET 上主要是让它别再弹。
+            e.SetObserved();
+            AppLog.Error("task", e.Exception, "未被 await 的任务里抛出的异常");
+        };
+
+        // UI 线程的异常：记下来并继续跑，一个控件刷新失败不该让整个程序退出。
+        Application.DispatcherUnhandledException += e =>
+        {
+            AppLog.Error("ui", e.Exception, "UI 线程/定时器里抛出的异常（已拦截，继续运行）");
+            e.Handled = true;
+        };
+
+        AppDomain.CurrentDomain.UnhandledException += (_, e) =>
+        {
+            AppLog.Fatal("unhandled", e.ExceptionObject as Exception ?? new Exception(e.ExceptionObject?.ToString()),
+                "进程级未处理异常，程序即将退出");
+
+            // 这是真正会终止进程的路径：拉起一个新的自己。
+            // Process.Start 会先派生进程，所以即使本进程随即退出也不影响。
+            CrashGuard.TryRestart("unhandled");
+        };
+
+        AppDomain.CurrentDomain.ProcessExit += (_, _) => AppLog.Info("exit", "进程退出");
     }
-    catch (Exception)
+    catch (Exception error)
     {
-        // 日志失败就算了。
+        AppLog.Error("hooks", error, "安装异常钩子失败");
     }
 }
 
