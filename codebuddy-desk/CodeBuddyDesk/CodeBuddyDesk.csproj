@@ -45,6 +45,14 @@
     <PackageReference Include="MarkView.Avalonia" Version="12.2.0" />
   </ItemGroup>
 
+  <!--
+    消息抓包日志：把每条从 IDE 收到的原始消息落到本地，用来核对「界面显示的内容」与
+    协议里的原始字段是否一致（工具名/title/参数）。用 NLog 是为了按天滚动和保留份数。
+  -->
+  <ItemGroup>
+    <PackageReference Include="NLog" Version="6.2.2" />
+  </ItemGroup>
+
   <!-- Octopus 的 host 侧：配对、安全通道、帧、方法分派都用它自己的实现。 -->
   <ItemGroup>
     <ProjectReference Include="..\..\Octopus-1.0.3026\src\Octopus.Remote.Host\Octopus.Remote.Host.csproj" />

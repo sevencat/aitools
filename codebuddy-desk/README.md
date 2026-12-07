@@ -315,7 +315,10 @@ ACP 的一条消息里其实混着三类块：`text`（正文）、`reasoning`�
 | 思考 | 只留一行「· 深度思考」（不展开正文） |
 | 工具调用 | 一行摘要，**参数一律不显示** |
 
-工具摘要的映射规则（`MessageParts.DescribeTool`）：
+工具摘要的映射规则（`MessageParts.DescribeTool`）分三层，缺一层就会显示歪：
+
+**第 1 层：按工具名认**（名字做归一化：只留字母并转小写，所以 `Read` / `read_file` /
+`mcp__filesystem__read_file` 都能落到同一个分支）
 
 | 工具 | 显示 |
 | --- | --- |
@@ -324,10 +327,21 @@ ACP 的一条消息里其实混着三类块：`text`（正文）、`reasoning`�
 | `Write` | `写入 …\Xxx.cs  +71` |
 | `Grep` / `Glob` | `搜索 <pattern>  (路径)` / `查找 …` |
 | `PowerShell` / `Bash` | `运行 <第一行命令>` |
+| `WebSearch` / `WebFetch` | `搜索网络 <query>` / `抓取 <url>` |
+| `ViewImage` | `查看图片 <路径>` |
 | `Browser*` | `查看页面` / `点击元素` / `输入文本` / 读取控制台 / 查看网络 … |
-| 不认识的工具 | 只显示工具名 |
 
-另外三条防噪规则：
+**第 2 层：名字认不出时按参数形状推断** —— 同时有 `old_string`/`new_string` 就是编辑；
+有 `file_path` + `content` 是写入；有 `pattern` 是搜索；有 `command` 是运行；只有路径就是读取。
+文件类工具的参数形状辨识度很高，比依赖 `name` 可靠。
+
+**第 3 层：最后的兜底** —— 剔掉「开始时间：…」这类纯 UI 文案后才用 `title` / `name`。
+
+> 这一层是踩坑补的：早期实现直接 `name ?? title ?? "tool"`，而 `title` 常常是 UI 文案
+> （截图里那个黑框的「开始时间: 2026/12/06 GMT +08:00 08:41:53」），于是本该显示
+> 「编辑 xxx +3 -4」的行被整段文案替换掉了。`--filtercheck` 里 `noUiTitleLeak` 就是防它回退。
+
+另外几条防噪规则：
 
 - 路径超过 46 字符压成「开头…文件名」，文件名始终保留；
 - 命令先剥掉 `[Console]::OutputEncoding=…;` 这类编码样板，否则截断后只剩样板、真正的命令看不见；
@@ -335,7 +349,32 @@ ACP 的一条消息里其实混着三类块：`text`（正文）、`reasoning`�
 - 没有任何片段、也不在输出的消息整条跳过，不会在屏幕上留一个空标题。
 
 摘要强制单行（内部换行压成空格），避免一条工具调用把整个列表撑乱。
-`--filtercheck` 用真实 ACP 样例验证：参数不泄漏、无 `\uXXXX`、无 JSON 花括号、行区间与 diff 都正确。
+`--filtercheck` 用真实 ACP 样例验证：参数不泄漏、无 `\uXXXX`、无 JSON 花括号、行区间与 diff 都正确、
+UI 文案不泄漏、`mcp__` 前缀能认。
+
+## 消息抓包日志（messages.log）
+
+显示歪了要能查。每条从 IDE 收到的消息都落到 **exe 同目录的 `messages.log`**，
+一行一条 JSON，用 NLog 写（`MessageLog.cs`）：
+
+```json
+{"pid":14160,"conversationId":"…","messageId":"…","role":"assistant","streaming":false,
+ "parts":[{"kind":"tool","text":"已读取 …DeskWorkspace.cs  L400-454"}],
+ "raw":"[{\"type\":\"tool-call\",\"tool\":{\"name\":\"Read\",…}}]"}
+```
+
+关键设计：
+
+- **`parts` 和 `raw` 一起记**：一份是界面实际显示的内容，一份是协议原始字段。
+  「显示成那样」到底是解析错还是渲染错，对照一眼就分得清；
+- **按内容去重**：流式输出时同一条消息会被推几十次，不去重会把日志刷满
+  （实测未去重 66 条消息写了 594 行，去重后 66 行）；
+- **`raw` 截断到 8000 字符**：工具参数里常带整段文件内容，不截会迅速吃磁盘；
+- **按天归档、保留 7 份**（`FileArchivePeriod.Day` + `ArchiveSuffixFormat = ".{0:yyyyMMdd}"`）；
+- **写失败绝不影响主程序**：初始化失败就整体停用，不让日志把消息处理拖垮。
+
+> NLog 6 的归档 API 变了：`ArchiveNumbering` / `ArchiveFileName` 已废弃，
+> 改用 `ArchiveSuffixFormat`；`ConcurrentWrites` 也已被移除。
 
 ## 消息文本不乱码（刻意避开的坑）
 
@@ -414,6 +453,99 @@ Desk 默认只开局域网 host。**手机走的是 Octopus 服务器（中继�
 **Octopus 那边每个实例是一个项目。** 项目 id 是 `ide:<pid>`，item id 是 `<pid>:<conversationId>`，
 所以多开窗口不会撞 id。设备看到的项目名就是该 IDE 的工作区文件夹名。
 
+> 每个实例页顶部那行「● 已连接 · cwd · N 个对话」已经去掉：它占一行高度，信息却几乎不变。
+> 断线改为在实例 tab 标题上显示「未连接」，异常在会话里用红条显示（见「报错与重试状态」）。
+
+### 每 3 秒扫描一次（自动发现新开的 IDE）
+
+实例目录是 **`%USERPROFILE%\.codebuddy\ide-acp\<pid>.json`**（里面是命名管道名与本次运行的令牌）。
+程序每 3 秒扫一次：新出现的 IDE 自动接上，退出的自动清掉，不用手动点「刷新」。
+
+难点不是发现新增，而是**别把好连接误杀**。IDE 会时不时重写 `<pid>.json`（令牌刷新），
+扫描时正好读到半个文件就会解析失败 —— 如果把这当成「实例消失」，一条正常连接会被反复断掉重连。
+所以 `InstanceSync.Plan` 分三种情况：
+
+| 情况 | 处理 |
+| --- | --- |
+| 进程已退出 | 移除，**连模型里的标签一起清掉**（否则留个永远「未连接」的空页） |
+| 进程还活着，但这次没扫到 | **保持不动** —— 多半是文件正在被重写 |
+| 进程还活着，端点（管道名或令牌）变了 | 重连 —— 旧令牌已失效，不换会一直连不上 |
+
+另外两个必要的细节：
+
+- **接入时立刻登记到模型**，不等首次连接结果。否则标签要等 5 秒连接超时才出现，连不上就永远不出现，
+  用户会觉得「明明开了新 IDE，这里什么都没发生」；
+- **只做增量**：完全一致的实例每轮都会被跳过（`Plan` 返回空），所以 3 秒这个频率不会重复 attach、
+  也不会打扰 IDE。手动「刷新」才走全量重连（`forceReconnect: true`）。
+
+`--scancheck` 覆盖 9 种情形：空、新增、完全一致（必须安静）、进程退出、文件正在重写（必须保持不动）、
+令牌轮换、管道名变化、混合、强制刷新。
+
+### 会话也要定期拉（运行中新开的会话）
+
+`conversation/list` **只在建连时调一次**的话，运行中新开的会话永远不会出现 —— IDE 不会主动把它推过来。
+所以连接存活期间每 5 秒重拉一次（`WatchConversationsAsync`），与读循环并发跑，读循环结束就一起停。
+
+三个必须守住的点：
+
+| 问题 | 处理 |
+| --- | --- |
+| 每轮都重新 attach 会重灌历史消息 | 已订阅的会话跳过（`ConversationSync.Plan`），实测 22 秒内每个会话只 attach 一次 |
+| IDE 一条连接最多 8 个订阅 | 到上限就放弃新会话并记一行，**绝不为订阅新的去断开用户正在看的会话** |
+| 会话多于 20 个时 `list` 只返回最近的 | 只有「返回数量 < limit」才判断删除；正好等于 limit 说明可能被截断，**一律不删** |
+
+#### 关掉的会话也要同步（删除）
+
+之前只增不删，于是 IDE 里关掉会话后，这边会永久留一个点不开的空会话页。现在补上删除，
+但**删除比新增危险得多**，所以判据很保守：
+
+```
+listed.Count < limit  →  列表是完整的  →  不在返回里的已订阅会话 = 被关掉了 → 删除
+listed.Count >= limit →  列表可能被截断 →  一律不删（否则误删界面上还看得见的旧会话）
+```
+
+删除时同时做三件事（少一件都会留下残迹）：
+
+1. `_subscribed.Remove(id)` —— 否则以后同名 id 出现时会被当成已订阅而跳过；
+2. `_model.RemoveConversation(...)` —— 模型里不删，界面就还会渲染它；
+3. 发 `conversation/detach` —— 不退订的话 IDE 那条管道的 8 个订阅名额一直被占着。
+
+另外：`conversations.Count == 0` 时**不能提前 return**。关掉最后一个会话时列表正好是空的，
+提前返回就永远同步不到「全关」。
+
+诊断日志只在会话数量变化时记一行（`conv-refresh · 会话数 1 -> 2`），
+所以「定期拉取在跑」不能只靠日志证明 —— `IdeConnection.ConversationRefreshCount` 是自检用的计数器，
+`--convwatchcheck` 用它确认 13 秒内确实刷新了 3 次。
+
+`--convcheck` 覆盖 12 种情形：空、首次全订、全部已订（必须安静）、新会话、已达上限、差一个满、
+服务端重复项、**单个关闭**、**全部关闭**、**列表正好等于 limit（必须不删）**、**关闭同时新开**。
+`--tabcheck` 再验证界面那一半：模型里删掉一个会话后，会话 tab 立刻从 `convTabs=3` 变成 2。
+
+## 报错与「重试」状态（以前完全看不到）
+
+IDE 因**上下文超限**、请求失败或被打断而停下来等用户点「重试」时，Desk 之前什么都不显示 ——
+界面看起来只是「对话突然不动了」。原因有两层，都是漏解析：
+
+| 位置 | 以前 | 现在 |
+| --- | --- | --- |
+| `state.error` | 完全没解析 | `ParseError` 支持字符串与对象两种形态 |
+| 报错消息 | `messageType:"system"`、正文为空 → 被当空消息跳过 | 正文空但有 `error` 时转成 `KindError` 片段 |
+
+`state.error` 有两种形态（都实测过）：纯字符串，或对象
+`{ code, message, requestId, traceId, data }`（IDE 内部 `Iti()` 造的就是后者，`code` 常见 3012）。
+没有 `message` 时退回 `data` 序列化 —— 总比什么都不显示强。
+
+界面三处提示：
+
+- **会话 tab 标题**加「出错」标记，扫一眼就知道哪个会话要处理；
+- **会话顶部红条**（在滚动区外，不干扰消息区按行号对齐的增量渲染）写明原因，并按文案粗判是不是
+  上下文超限：是则提示「先在 IDE 里压缩上下文或新开会话，再重试」，否则提示「点重试」；
+- 消息流里那条报错本身渲染成浅红卡片（`KindError`），不会和正常回复混在一起。
+
+状态恢复正常后红条会自动收起（`Failed` 为假即隐藏），不会一直误报。
+`--errorcheck` 覆盖解析（null / 字符串 / 对象带 code / 无 message 走 data 兜底 / 空正文转 error 片段），
+`--tabcheck` 覆盖界面（注入「上下文超限」→ `visible=True` 且标题带「出错」，清除后 `visible=False`）。
+
 ## 协议要点（为什么不需要重写 Octopus）
 
 | 层 | 用谁的实现 |
@@ -435,31 +567,97 @@ dotnet run
 
 首次会还原 `Aprillz.MewUI.Backend.Direct2D` 与 Octopus 的两个工程。
 
-## 只依赖 Win32 + Direct2D（裁剪 DLL）
+## 界面：Avalonia + Fluent 2
 
-不要引用 `Aprillz.MewUI` 元包 —— 它会把三个平台宿主（Win32 / X11 / macOS）和四个渲染后端
-（Direct2D / GDI / MewVG×2）全部拉进输出目录。**只引用后端包**即可，依赖链自带平台与核心：
+> 这一节原先是 MewUI 的内容，项目已迁到 Avalonia，这里同步更新。
 
-```
-Aprillz.MewUI.Backend.Direct2D → Aprillz.MewUI.Platform.Win32 → Aprillz.MewUI.Core
-```
+依赖只有三块（`CodeBuddyDesk.csproj`）：
 
 ```xml
-<PackageReference Include="Aprillz.MewUI.Backend.Direct2D" Version="0.22.1" />
+<PackageReference Include="Avalonia" Version="12.2.0" />
+<PackageReference Include="Sevencat.Avalonia.Win64Aio" Version="12.2.0.1" />   <!-- 托管+原生合并的 win-x64 运行时 -->
+<PackageReference Include="MarkView.Avalonia" Version="12.2.0" />             <!-- 消息正文的 Markdown 渲染 -->
+<PackageReference Include="NLog" Version="6.2.2" />                            <!-- 消息抓包日志 -->
 ```
+
+`Avalonia` 与 `Win64Aio` 的版本必须对齐（12.2.x）：`Win64Aio` 只提供 Win32/Skia 的原生与托管胶水，
+不含 Avalonia 本体，版本错位会在启动时因托管/原生不匹配直接挂掉。
+
+启动链在 `DeskApp.BuildAvaloniaApp`：显式 Win32 + Skia + HarfBuzz + Inter，
+渲染走 `Win32RenderingMode.AngleEgl`。
+
+### Fluent 2 主题
 
 ```csharp
-Win32Platform.Register();
-Direct2DBackend.Register();   // 必须注册后端，否则首次布局抛 No graphics backend registered
+Styles.Add(new Fluent2Theme());   // DeskApp.Initialize
 ```
 
-效果（Debug 输出目录）：
+**颜色一律取主题令牌，不写死色值**（`DeskTheme` 里集中转发）：
 
-| | 元包 | 只引用 Direct2D |
-| --- | --- | --- |
-| MewUI 相关 DLL | 9 个（含 GDI、MewVG×3、MacOS、X11） | **3 个** |
-| 全部 DLL | 17 个 | **7 个** |
-| 发布包总大小（win-x64, framework-dependent） | — | **6.7 MB / 7 个 DLL** |
+| 用途 | 资源键 |
+| --- | --- |
+| 次要文字（时间、说明） | `TextFillColorSecondaryBrush` |
+| 卡片底 | `CardBackgroundFillColorDefaultBrush` |
+| 卡片描边 | `CardStrokeColorDefaultBrush` |
+| 强调色（选中标签/待处理） | `AccentFillColorDefaultBrush` |
+| 次级填充（输入框、次要按钮） | `SubtleFillColorSecondaryBrush` |
+| 窗口底 | `ApplicationPageBackgroundThemeBrush` |
+
+两个踩过的坑：
+
+- **窗口底不能用 `LayerFillColorDefaultBrush`**：它是半透明的 `#80FFFFFF`，而 Win32 后端默认不开 Mica，
+  半透明直接叠在黑色上，整个窗口发灰。`ApplicationPageBackgroundThemeBrush` 才是不透明的页面底色。
+  `--themecheck` 会把每个令牌的实际值打出来，一看就知道有没有落回兜底色。
+- **不要嵌套圆角描边**：消息本身是圆角卡片，外层会话区再套一圈圆角边框，交界处两层圆角叠在一起很脏。
+  外层只留一条 1px 分隔线，靠间距分组。
+
+`TabItem` 用 class 分两层（`instance` / `conversation`），颜色取 `DeskTheme.Accent` / `TextSecondary`，
+这样跟随系统强调色与浅/深色主题。
+
+### 界面细节（Avalonia 踩过的坑）
+
+- **字号**：`Window.FontSize = 14`（`DeskTheme.FontSize`）做全局基线，个别控件再显式调；
+- `StackPanel` 默认纵向，工具栏/按钮行要显式 `.Horizontal()`；
+- `TextBlock` 默认**不折行**，长段落必须 `TextWrapping.Wrap`，否则整行被右边缘裁掉；
+- 消息区滚动必须 `HorizontalScrollBarVisibility = Disabled`：否则 `ScrollViewer` 按无限宽测量，
+  不折行的文本会一直延伸到窗口外；
+- 工具栏用 `WrapPanel` + 短标签（「启动」「停止」「扫码」）：窄窗口下长标签（「停止 Octopus」
+  「手机扫码配对」）会把整行挤成两行；
+- 状态区不能用 `DockPanel` 的 `Top`：它按无限宽度测量子元素，`WrapPanel` 会以为放得下一行，
+  排布时再换行就被裁掉 —— 用 `Grid` 的 `Auto` 行给有限宽度；
+- `ScrollViewer` 里的内容要能被自检读回文字，遍历控件时必须穿过 `Decorator`（卡片是 `Border`），
+  否则 `CollectRows` 读到空列表（曾经因此显示 `rows=0`）。
+
+### 标签条：Material 风格（整条底色 + 白色下划线）
+
+两层用同一套样子、只换底色，色相拉开以便一眼区分层级：
+
+| 层 | 底色 | 字号 | 指示条 |
+| --- | --- | --- | --- |
+| 实例（外层） | Material Blue 700 `#0F6CBD` | 14 | 白色 3px |
+| 会话（内层） | Material Teal 700 `#0F766E` | 12 | 白色 3px |
+
+Fluent 2 的 `TabItem` 模板里**没有「底部指示条」这个部件**，靠 Style 的属性 setter 做不出来，
+所以用自定义模板（`DelegateControlTemplate` + `BuildTabChrome`）。这里也有一个版本坑：
+Avalonia 自带的模板工厂类在不同版本里名字不一样，自己实现 `IControlTemplate` 只依赖这个稳定接口：
+
+```csharp
+internal sealed class DelegateControlTemplate : IControlTemplate
+{
+    public TemplateResult<Control> Build(TemplatedControl control) => new(build(control), new NameScope());
+}
+```
+
+模板只在创建时构建一次，所以选中态要自己跟：订阅 `TabItem.IsSelectedProperty` 手动切换指示条的
+`IsVisible` 与文字颜色（`TabItem` 的 `Header` 变化也要跟，否则会话标题更新后仍显示旧文字）。
+
+三个必须踩过才知道的点：
+
+- **tab 自身要透明**，底色由各自的 `TabControl.Background` 提供，否则每个 tab 各画一块色，中间有缝；
+- **每个内容区都必须自带不透明底**（实例页 `body.Background`、会话页 `scroll.Background`）。
+  `TabControl.Background` 影响的是整个控件区域，内容区透明的话底色会整片透上来 ——
+  实例层和会话层各踩过一次，症状都是整个消息区变成一大片蓝/青。
+- 指示条放在 Grid 的第二行而不是叠在文字上，这样选中/未选中切换时文字不会上下跳。
 
 发布：
 
@@ -469,28 +667,6 @@ dotnet publish -c Release -r win-x64 --self-contained false -o publish
 
 > 不要给项目设 `RuntimeIdentifier`：那会把输出目录改成 `net11.0\win-x64\`，
 > 连带让「配置跟着 exe 走」的位置变化、设备身份丢失。RID 只在 `dotnet publish` 时给。
-
-### 界面用到的 MewUI 细节（踩过的坑）
-
-- **整体字号**在 `ThemeManager.DefaultMetrics` 上调，必须在应用启动前设：
-
-  ```csharp
-  ThemeManager.DefaultMetrics = ThemeMetrics.Default with
-  {
-      FontSize = 14, FontSizeSmall = 12, FontSizeMedium = 16,
-      FontSizeLarge = 20, FontSizeExtraLarge = 24, BaseControlHeight = 32
-  };
-  ```
-
-  `ThemeMetrics` 是 record，用 `with` 改；出厂值是 12/11/14/18/22、基线高 28，这里统一 +2 并把
-  基线高加到 32 —— 只放大字号不改基线高，按钮和输入框的行高会跟不上、字被裁掉。
-  字号是**控件级**属性、没有继承关系，所以还要避免个别控件写死的字号破坏层级。
-- `TabControl.Tabs` 是**只读**的：加用 `AddTab(item)`，删用 `RemoveTabAt(index)`；没有 `IndexOf`；
-- `TabItem.Header` 是 `Element`（不是字符串），`AddTab` 会校验它非空 —— 用 `new Label().Text(...)`；
-  单独设 `HeaderText` 会在 AddTab 时抛 `TabItem.Header must be set`；
-- `StackPanel` 默认纵向，工具栏/按钮行要显式 `.Orientation(Orientation.Horizontal)`；
-- 消息区用 `ScrollViewer().Height(470).Content(panel)` 固定高度，能滚；
-- 二维码用 `ImageSource.FromBgraPixels` + `Image().Source(...)`，按整数倍放大避免模糊。
 
 ### 自检（不开界面也能验证）
 
@@ -557,6 +733,21 @@ $env:CBD_HEALTHY_SECONDS='3'; .\bin\Debug\net11.0\CodeBuddyDesk.exe --healthyres
 
 # 提问卡片自检：真实 pendingQuestion 形状解析、边界情况、答案 JSON 形状
 .\bin\Debug\net11.0\CodeBuddyDesk.exe --questioncheck
+
+# 主题自检：Fluent 2 令牌是否真取到（不是兜底色），并离屏渲染一张 ui-shot.png
+.\bin\Debug\net11.0\CodeBuddyDesk.exe --themecheck
+
+# 实例扫描自检：真实目录 + 增量同步决策（别误杀好连接）
+.\bin\Debug\net11.0\CodeBuddyDesk.exe --scancheck
+
+# 会话订阅自检：新会话检测、关闭同步（含 limit 截断保护）、订阅上限
+.\bin\Debug\net11.0\CodeBuddyDesk.exe --convcheck
+
+# 会话刷新循环自检：13 秒后 refreshCount 应 ≥ 3，证明定期拉取真的在跑
+.\bin\Debug\net11.0\CodeBuddyDesk.exe --convwatchcheck
+
+# 报错/重试状态自检：state.error 的两种形态、空正文报错消息的转换
+.\bin\Debug\net11.0\CodeBuddyDesk.exe --errorcheck
 ```
 
 **所有自检都可以加 `--hold`**：程序写完日志后不退出，窗口和弹窗都留着给你看。
@@ -617,6 +808,20 @@ dotnet run --project octopus-proxy\ProxyProbe -- "octopus://pair?v=1&id=…&fp=�
 | 自动继续默认关 | ✅ `defaultOff=True`、`persistedOn/Off` 往返正确；界面 `autoLine=自动继续：关` |
 | 提问卡片 | ✅ 真实形状解析出 3 问（单选/多选/自由输入）；id 缺失补 `q-0`、非字符串 option 被丢弃；答案 `{"q1":"方案 B：加开关"}` 中文不转义 |
 | 提问渲染 | ✅ 注入 3 选项提问后：tab 显示 `⚠1`，消息区出现「❓ 需要你选择」，`buttons=4` |
+| 工具摘要不串 | ✅ `--filtercheck` 新增回归：`title` 为「开始时间：…」时仍正确显示「已读取 …L400-454」「编辑 …+1 -3」，`noUiTitleLeak=True` |
+| 抓包日志 | ✅ `messages.log` 一行一条（`pid/parts/raw`），按内容去重后 66 条消息 66 行 |
+| Fluent 2 主题 | ✅ 6 个令牌全部 `found=True`；窗口底 `#FFF3F3F3` 不透明（避开 `#80FFFFFF` 的半透明发灰） |
+| 主题观感 | ✅ 离屏渲染核对：工具栏一行、消息卡片有层次、无双层边框、输入框有提示语 |
+| 自动扫描实例 | ✅ 程序运行中新建实例文件 → 3 秒内出现标签（`instances=2`、`tab[32100] scanprobe`）；运行 9 秒只有 2 条 scan 日志，无抖动 |
+| 清理死实例 | ✅ 进程退出的旧实例不再留空标签（`instances` 从 2 降到 1） |
+| 同步决策 | ✅ `--scancheck` 9 种情形全过：完全一致时返回空计划（不会每 3 秒重连）、文件半写时保持不动、令牌轮换时重连 |
+| 会话自动发现 | ✅ 之前漏掉的第二个会话（`title=测试`）现在被订阅：`convTabs` 从 1 变 2 |
+| 会话关闭同步 | ✅ `--convcheck` 12 项全过（含「列表正好等于 limit 时必须不删」）；`--tabcheck` 里删掉会话后 `convTabs=3 → 2` |
+| 不重复订阅 | ✅ 22 秒内每个会话只 attach 一次；`--convcheck` 7 种情形全过 |
+| 刷新循环存活 | ✅ `--convwatchcheck`：13 秒内 `refreshCount=3`、`loopAlive=True` |
+| Material 标签条 | ✅ 离屏渲染核对：实例层蓝条 + 会话层 teal 条，选中项都是白色下划线，两处内容区都未被底色渗透 |
+| 状态行已去掉 | ✅ 截图核对：蓝条下直接是青条，中间那行「已连接 · 路径 · N 个对话」不再占位；断线改在 tab 标题上显示「未连接」 |
+| 报错/重试可见 | ✅ `--errorcheck` 5 项全过；`--tabcheck`：注入上下文超限 → `visible=True` + 标题「出错」，清除后 `visible=False` |
 | 依赖裁剪 | ✅ MewUI DLL 9→3，全部 DLL 17→7；Direct2D 下界面/二维码/弹窗/发布版均正常 |
 | 字号 | ✅ 出厂 12/11/14/18/22 基线高 28 → 生效 14/12/16/20/24 基线高 32；字体 `Microsoft YaHei UI` |
 

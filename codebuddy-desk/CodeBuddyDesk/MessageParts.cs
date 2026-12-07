@@ -3,12 +3,15 @@ using System.Text.Json.Nodes;
 
 namespace CodeBuddyDesk;
 
-/// <summary>消息里的一个片段：正文、思考、或一次工具调用的摘要。</summary>
+/// <summary>消息里的一个片段：正文、思考、一次工具调用的摘要，或一条报错。</summary>
 public sealed record MessagePart(string Kind, string Text)
 {
     public const string KindText = "text";
     public const string KindThinking = "thinking";
     public const string KindTool = "tool";
+
+    /// <summary>报错（IDE 里那条「出错了 / 可重试」的提示）。</summary>
+    public const string KindError = "error";
 }
 
 /// <summary>
@@ -85,46 +88,24 @@ public static class MessageParts
         target.Add(new MessagePart(kind, clean));
     }
 
-    /// <summary>一次工具调用 → 一行摘要。认不出来的工具就只留名字，绝不倒参数。</summary>
+    /// <summary>
+    /// 一次工具调用 → 一行摘要。
+    ///
+    /// 只看 <c>name</c> 不够稳：ACP 的 tool 里 name 可能缺失、可能被包成 <c>mcp__server__tool</c>，
+    /// 而 <c>title</c> 往往是 UI 文案（「开始时间：2026/12/06 …」）而不是工具名。
+    /// 早期实现拿 title 兜底，结果本该显示「编辑 xxx」的行被换成了那段文案。
+    ///
+    /// 这里分三层：认识的工具名 → 按参数形状推断 → 清理后的 title / name。
+    /// </summary>
     private static string DescribeTool(JsonObject tool)
     {
-        var name = tool["name"]?.GetValue<string>() ?? tool["title"]?.GetValue<string>() ?? "tool";
+        var rawName = Text(tool["name"]);
+        var title = Text(tool["title"]);
         var args = tool["args"] as JsonObject ?? [];
 
-        var line = name switch
-        {
-            "Read" or "read" => ReadLine(args),
-            "Edit" or "edit" or "MultiEdit" => EditLine(args),
-            "Write" or "write" => WriteLine(args),
-            "Grep" or "grep" or "Search" => SearchLine("搜索", args),
-            "Glob" or "glob" => SearchLine("查找", args),
-            "PowerShell" or "Bash" or "Shell" or "RunCommand" => RunLine(args),
-            "TaskOutput" => "等待任务 " + Detail(Text(args["task_id"])),
-            "TaskCreate" => "新建任务",
-            "TaskUpdate" => "更新任务",
-            "TaskList" => "查看任务",
-            "BrowserNavigate" => "打开 " + Detail(Text(args["url"])),
-            "BrowserSnapshot" => "查看页面",
-            "BrowserClick" => "点击元素",
-            "BrowserType" => "输入文本",
-            "BrowserFill" => "填写表单",
-            "BrowserScroll" => "滚动页面",
-            "BrowserConsole" => "读取控制台",
-            "BrowserNetwork" => "查看网络",
-            "BrowserTakeScreenshot" => "截图",
-            "BrowserPressKey" => "按键",
-            "BrowserHistory" => "页面前进/后退",
-            "BrowserTabs" => "切换标签页",
-            "BrowserSelectOption" => "选择选项",
-            "BrowserDrag" => "拖拽元素",
-            "BrowserPaste" => "粘贴文本",
-            "WebFetch" => "抓取 " + Detail(Text(args["url"])),
-            "ReadLints" => LintLine(args),
-            "Skill" => "技能 " + Detail(Text(args["skill"])),
-            _ => name
-        };
+        var line = ByName(rawName, args) ?? InferFromArgs(args) ?? FallbackText(title, rawName);
 
-        if (string.IsNullOrWhiteSpace(line)) line = name;
+        if (string.IsNullOrWhiteSpace(line)) line = "工具调用";
 
         // 失败的调用要显眼一点，别让人以为成功了。
         var status = tool["status"]?.GetValue<string>() ?? "";
@@ -134,8 +115,115 @@ public static class MessageParts
         return OneLine(line);
     }
 
+    /// <summary>按工具名认。名字做归一化，容忍 mcp__ / 驼峰 / 下划线等写法。</summary>
+    private static string? ByName(string rawName, JsonObject args)
+    {
+        // 只留字母并转小写：Read / read_file / mcp__fs__read / PowerShell 都能落到同一串。
+        var name = new string(rawName.Where(char.IsLetter).ToArray()).ToLowerInvariant();
+        if (name.Length == 0) return null;
+
+        if (name.StartsWith("read", StringComparison.Ordinal)) return ReadLine(args);
+        if (name.StartsWith("edit", StringComparison.Ordinal) || name.Contains("patch") || name.Contains("replace"))
+            return EditLine(args);
+        if (name.StartsWith("write", StringComparison.Ordinal) || name.StartsWith("createfile", StringComparison.Ordinal))
+            return WriteLine(args);
+        if (name.StartsWith("grep", StringComparison.Ordinal) || name.Contains("search")) return SearchLine("搜索", args);
+        if (name.StartsWith("glob", StringComparison.Ordinal) || name.StartsWith("find", StringComparison.Ordinal))
+            return SearchLine("查找", args);
+        if (name.StartsWith("powershell", StringComparison.Ordinal) || name.StartsWith("bash", StringComparison.Ordinal)
+            || name.StartsWith("shell", StringComparison.Ordinal) || name.StartsWith("terminal", StringComparison.Ordinal)
+            || name.StartsWith("execute", StringComparison.Ordinal) || name.StartsWith("run", StringComparison.Ordinal))
+            return RunLine(args);
+        if (name.StartsWith("webfetch", StringComparison.Ordinal) || name.StartsWith("fetch", StringComparison.Ordinal))
+            return "抓取 " + Detail(Text(args["url"]));
+        if (name.StartsWith("websearch", StringComparison.Ordinal) || name.Contains("searchweb"))
+            return "搜索网络 " + Detail(Text(args["query"]));
+        if (name.StartsWith("viewimage", StringComparison.Ordinal) || name.Contains("image"))
+            return "查看图片 " + Detail(Text(args["image_path"]) is { Length: > 0 } p ? ShortenPath(p) : "");
+        if (name.StartsWith("readlints", StringComparison.Ordinal) || name.Contains("lints")) return LintLine(args);
+        if (name.StartsWith("skill", StringComparison.Ordinal)) return "技能 " + Detail(Text(args["skill"]));
+
+        if (name.StartsWith("browser", StringComparison.Ordinal)) return BrowserLine(name, args);
+
+        if (name.StartsWith("taskoutput", StringComparison.Ordinal)) return "等待任务 " + Detail(Text(args["task_id"]));
+        if (name.StartsWith("taskcreate", StringComparison.Ordinal)) return "新建任务";
+        if (name.StartsWith("taskupdate", StringComparison.Ordinal)) return "更新任务";
+        if (name.StartsWith("tasklist", StringComparison.Ordinal) || name.StartsWith("taskget", StringComparison.Ordinal)) return "查看任务";
+
+        return null;
+    }
+
+    private static string BrowserLine(string name, JsonObject args)
+    {
+        if (name.Contains("navigate") || name.Contains("open")) return "打开 " + Detail(Text(args["url"]));
+        if (name.Contains("snapshot")) return "查看页面";
+        if (name.Contains("click") || name.Contains("mouseclick")) return "点击元素";
+        if (name.Contains("fill")) return "填写表单";
+        if (name.Contains("type") || name.Contains("paste")) return "输入文本";
+        if (name.Contains("scroll")) return "滚动页面";
+        if (name.Contains("console")) return "读取控制台";
+        if (name.Contains("network")) return "查看网络";
+        if (name.Contains("screenshot")) return "截图";
+        if (name.Contains("presskey") || name.Contains("press")) return "按键";
+        if (name.Contains("history")) return "页面前进/后退";
+        if (name.Contains("tab")) return "切换标签页";
+        if (name.Contains("select")) return "选择选项";
+        if (name.Contains("drag")) return "拖拽元素";
+
+        return "浏览器操作";
+    }
+
+    /// <summary>
+    /// 名字认不出时，靠参数形状判断。文件类工具的参数长得很有辨识度，
+    /// 这比依赖 name 靠谱得多，也不会把 UI 文案当成工具名显示出来。
+    /// </summary>
+    private static string? InferFromArgs(JsonObject args)
+    {
+        if (args.Count == 0) return null;
+
+        var path = Text(args["file_path"]) is { Length: > 0 } p ? p : Text(args["path"]);
+
+        // 编辑的特征：同时带原文与替换文。
+        if (Text(args["old_string"]).Length > 0 || Text(args["new_string"]).Length > 0) return EditLine(args);
+
+        if (path.Length > 0 && Text(args["content"]).Length > 0) return WriteLine(args);
+        if (Text(args["pattern"]).Length > 0) return SearchLine("搜索", args);
+
+        if (Text(args["command"]).Length > 0 || args["command"] is JsonArray) return RunLine(args);
+        if (Text(args["url"]).Length > 0) return "打开 " + Detail(Text(args["url"]));
+
+        if (path.Length > 0) return ReadLine(args);
+
+        return null;
+    }
+
+    /// <summary>
+    /// 实在认不出才用 title/名字，而且要先剔掉「开始时间：…」这类纯 UI 文案——
+    /// 那正是之前把正常摘要覆盖掉的原因。
+    /// </summary>
+    private static string FallbackText(string title, string rawName)
+    {
+        var candidate = OneLine(title);
+
+        if (candidate.Length == 0 || LooksLikeUiText(candidate))
+        {
+            candidate = OneLine(rawName);
+        }
+
+        return candidate.Length == 0 || LooksLikeUiText(candidate) ? "工具调用" : Trim(candidate, 60);
+    }
+
+    private static bool LooksLikeUiText(string text) =>
+        text.Contains("开始时间", StringComparison.Ordinal)
+        || text.Contains("结束时间", StringComparison.Ordinal)
+        || text.StartsWith("2026", StringComparison.Ordinal)
+        || text.StartsWith("2025", StringComparison.Ordinal)
+        || text.Length > 200;
+
     private static string OneLine(string text) =>
         string.Join(' ', text.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries).Select(s => s.Trim()));
+
+    private static string Trim(string text, int max) => text.Length <= max ? text : text[..max] + "…";
 
     private static string ReadLine(JsonObject args)
     {

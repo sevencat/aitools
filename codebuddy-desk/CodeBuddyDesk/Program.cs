@@ -73,7 +73,10 @@ if (args.Contains("--filtercheck"))
       {"type":"tool-call","tool":{"name":"Edit","status":"executed","args":{"file_path":"f:\\github\\aitools\\codebuddy-desk\\CodeBuddyDesk\\DeskWindow.cs","old_string":"a\nb","new_string":"a\nb\nc\nd"}}},
       {"type":"tool-call","tool":{"name":"Grep","status":"executed","args":{"pattern":"member name=\"P:Aprillz","path":"E:\\program\\nuget\\cache\\aprillz.mewui.core\\0.22.1\\lib\\net10.0\\Aprillz.MewUI.xml"}}},
       {"type":"tool-call","tool":{"name":"PowerShell","status":"executed","args":{"command":"cd f:\\github\\aitools\nGet-Process -Name X -ErrorAction SilentlyContinue","description":"停进程"}}},
-      {"type":"tool-call","tool":{"name":"SomeUnknownTool","args":{"blob":"<very long json {\\\"x\\\": 1}"}}}
+      {"type":"tool-call","tool":{"name":"SomeUnknownTool","args":{"blob":"<very long json {\\\"x\\\": 1}"}}},
+      {"type":"tool-call","tool":{"title":"开始时间: 2026/12/06 GMT +08:00 08:41:53","status":"executed","args":{"file_path":"f:\\github\\aitools\\codebuddy-desk\\CodeBuddyDesk\\DeskWorkspace.cs","offset":400,"limit":55}}},
+      {"type":"tool-call","tool":{"name":"mcp__filesystem__read_file","status":"executed","args":{"path":"f:\\github\\aitools\\codebuddy-desk\\CodeBuddyDesk\\Ui.cs"}}},
+      {"type":"tool-call","tool":{"title":"开始时间: 2026/12/06 GMT +08:00 09:02:11","status":"executed","args":{"file_path":"f:\\github\\aitools\\codebuddy-desk\\CodeBuddyDesk\\Snapshots.cs","old_string":"a\nb\nc","new_string":"a"}}}
     ]
     """);
 
@@ -87,7 +90,7 @@ if (args.Contains("--filtercheck"))
     var all = string.Join("\n", parts.Select(p => p.Text));
 
     lines.Add("");
-    lines.Add($"partCount={parts.Count}（应为 7：思考 + 正文 + 5 个工具）");
+    lines.Add($"partCount={parts.Count}（应为 10：思考 + 正文 + 8 个工具）");
     lines.Add($"thinkingCollapsed={parts.Count(p => p.Kind == MessagePart.KindThinking && p.Text == "深度思考") == 1}");
     lines.Add($"noArgsDump={!all.Contains("file_path") && !all.Contains("old_string") && !all.Contains("new_string")}");
     lines.Add($"noUnicodeEscape={!all.Contains("\\u00")}");
@@ -97,7 +100,232 @@ if (args.Contains("--filtercheck"))
     lines.Add($"commandFirstLineOnly={!all.Contains("Get-Process")}");
     lines.Add($"unknownToolNoArgs={all.Contains("SomeUnknownTool") && !all.Contains("blob")}");
 
+    // 回归：name 缺失时曾拿 title 兜底，而 title 可能是「开始时间：…」这样的 UI 文案，
+    // 于是本该显示「编辑 xxx +3 -4」的行变成了那段文案。
+    lines.Add($"noUiTitleLeak={!all.Contains("开始时间") && !all.Contains("GMT +08:00")}");
+    lines.Add($"titleFallbackInfersRead={all.Contains("已读取") && all.Contains("DeskWorkspace.cs  L400-454")}");
+    lines.Add($"titleFallbackInfersEdit={all.Contains("编辑") && all.Contains("Snapshots.cs  +1 -3")}");
+
+    // mcp__server__tool 这种前缀也要能认出来，否则会退化成只显示工具名。
+    lines.Add($"mcpPrefixedRead={all.Contains("已读取") && all.Contains("Ui.cs")}");
+
     File.WriteAllText(log, string.Join(Environment.NewLine, lines));
+    return;
+}
+
+if (args.Contains("--scancheck"))
+{
+    // 自检：实例目录扫描 + 增量同步决策。重点是「别把好连接误杀」。
+    var log = Path.Combine(AppPaths.StateDirectory, "scancheck.log");
+    var lines = new List<string>();
+
+    try
+    {
+        // 1) 真实目录：能扫出活着的实例，且不抛异常。
+        var scanned = IdeInstanceScanner.ScanAlive();
+        lines.Add($"root={IdeInstanceScanner.RootDirectory} exists={Directory.Exists(IdeInstanceScanner.RootDirectory)}");
+        lines.Add($"scannedAlive={scanned.Count}");
+
+        foreach (var instance in scanned.Take(5))
+        {
+            lines.Add($"  pid={instance.Pid} socket={instance.Socket} cwd={instance.Cwd}");
+        }
+
+        lines.Add($"isAliveSelf={IdeInstanceScanner.IsAlive(Environment.ProcessId)}（应为 True）");
+        lines.Add($"isAliveBogus={IdeInstanceScanner.IsAlive(-1)}（应为 False）");
+
+        // 2) 决策逻辑
+        IdeInstance Make(int pid, string socket, string token = "t1") =>
+            new(pid, socket, token, $"f:\\w\\p{pid}", DateTimeOffset.Now, true);
+
+        bool AllAlive(int _) => true;
+        bool NoneAlive(int _) => false;
+
+        // 2.1 空 + 空 → 什么都不做
+        var plan = InstanceSync.Plan([], [], AllAlive);
+        lines.Add("");
+        lines.Add($"1 empty=> {plan.IsEmpty}（应为 True）");
+
+        // 2.2 新增一个
+        plan = InstanceSync.Plan([], [Make(1, "pipe://a")], AllAlive);
+        lines.Add($"2 add=> connect={plan.Connect.Count} reconnect={plan.Reconnect.Count} remove={plan.Remove.Count}（应 1/0/0）");
+
+        // 2.3 完全一致 → 不做任何事（这是每 3 秒的主路径，必须安静）
+        var existing = new[] { Make(1, "pipe://a") };
+        plan = InstanceSync.Plan(existing, [Make(1, "pipe://a")], AllAlive);
+        lines.Add($"3 unchanged=> {plan.IsEmpty}（应为 True，否则每 3 秒都会重连）");
+
+        // 2.4 进程退出 → 移除
+        plan = InstanceSync.Plan(existing, [], NoneAlive);
+        lines.Add($"4 exited=> remove={plan.Remove.Count} pid={string.Join(",", plan.Remove)}（应 1/1）");
+
+        // 2.5 进程还活着但这次没扫到（文件正在被重写）→ 保持不动
+        plan = InstanceSync.Plan(existing, [], AllAlive);
+        lines.Add($"5 fileMidWrite=> {plan.IsEmpty}（应为 True：不能因为读到半个文件就断掉好连接）");
+
+        // 2.6 令牌变了 → 重连（旧令牌已失效）
+        plan = InstanceSync.Plan(existing, [Make(1, "pipe://a", "t2")], AllAlive);
+        lines.Add($"6 tokenRotated=> reconnect={plan.Reconnect.Count} token={plan.Reconnect.FirstOrDefault()?.Token}（应 1/t2）");
+
+        // 2.7 管道名变了 → 重连
+        plan = InstanceSync.Plan(existing, [Make(1, "pipe://b")], AllAlive);
+        lines.Add($"7 socketChanged=> reconnect={plan.Reconnect.Count}（应 1）");
+
+        // 2.8 混合：一个保留、一个新增、一个退出
+        var two = new[] { Make(1, "pipe://a"), Make(2, "pipe://b") };
+        plan = InstanceSync.Plan(two, [Make(1, "pipe://a"), Make(3, "pipe://c")],
+            pid => pid != 2);
+        lines.Add($"8 mixed=> connect={plan.Connect.Count}(pid {string.Join(",", plan.Connect.Select(i => i.Pid))}) " +
+                  $"reconnect={plan.Reconnect.Count} remove={plan.Remove.Count}(pid {string.Join(",", plan.Remove)})（应 1/0/1）");
+
+        // 2.9 手动刷新 → 全部重连
+        plan = InstanceSync.Plan(two, two, AllAlive, forceReconnect: true);
+        lines.Add($"9 force=> reconnect={plan.Reconnect.Count}（应为 2）");
+    }
+    catch (Exception error)
+    {
+        lines.Add("[error] " + error);
+    }
+
+    File.WriteAllText(log, string.Join(Environment.NewLine, lines));
+    return;
+}
+
+if (args.Contains("--convcheck"))
+{
+    // 自检：运行中新会话的订阅决策。重点是不重复订阅、不超上限、不误删。
+    var log = Path.Combine(AppPaths.StateDirectory, "convcheck.log");
+    var lines = new List<string>();
+
+    try
+    {
+        static (string, string) C(string id, string title = "") => (id, title);
+
+        const int limit = 20;
+        var none = new HashSet<string>(StringComparer.Ordinal);
+
+        // 1 空列表 → 什么都不订阅
+        var plan = ConversationSync.Plan(none, [], 8, limit);
+        lines.Add($"1 empty=> {plan.IsEmpty}（应为 True）");
+
+        // 2 首次连接：列表里 3 个都没订阅 → 全订
+        plan = ConversationSync.Plan(none, [C("a"), C("b"), C("c")], 8, limit);
+        lines.Add($"2 firstAttach=> attach={plan.Attach.Count}({string.Join(",", plan.Attach.Select(a => a.Id))})（应 3）");
+
+        // 3 全部已订阅 → 空计划（否则每 5 秒都会重灌历史消息）
+        var two = new HashSet<string>(["a", "b"], StringComparer.Ordinal);
+        plan = ConversationSync.Plan(two, [C("a"), C("b")], 8, limit);
+        lines.Add($"3 allSubscribed=> {plan.IsEmpty}（应为 True）");
+
+        // 4 运行中新开一个 → 只订新的
+        plan = ConversationSync.Plan(two, [C("new", "测试"), C("a"), C("b")], 8, limit);
+        lines.Add($"4 newAppeared=> attach={plan.Attach.Count} id={plan.Attach.FirstOrDefault().Id} " +
+                  $"title={plan.Attach.FirstOrDefault().Title}（应 1 / new / 测试）");
+
+        // 5 已满 8 个 → 放弃新的，但不报错
+        var full = new HashSet<string>(["1", "2", "3", "4", "5", "6", "7", "8"], StringComparer.Ordinal);
+        plan = ConversationSync.Plan(full, [C("9")], 8, limit);
+        lines.Add($"5 atCapacity=> attach={plan.Attach.Count} truncated={plan.Truncated}（应 0 / True）");
+
+        // 6 差一个满：订一个，其余截断
+        var almost = new HashSet<string>(["1", "2", "3", "4", "5", "6", "7"], StringComparer.Ordinal);
+        plan = ConversationSync.Plan(almost, [C("8"), C("9")], 8, limit);
+        lines.Add($"6 oneRoom=> attach={plan.Attach.Count} id={plan.Attach.FirstOrDefault().Id} truncated={plan.Truncated}（应 1 / 8 / True）");
+
+        // 7 服务端重复项 → 只订一次
+        plan = ConversationSync.Plan(none, [C("a"), C("a")], 8, limit);
+        lines.Add($"7 duplicate=> attach={plan.Attach.Count}（应为 1）");
+
+        // 8 会话被关闭：列表未触及 limit，缺的就是关了 → 删除
+        plan = ConversationSync.Plan(two, [C("a")], 8, limit);
+        lines.Add($"8 closed=> remove={plan.Remove.Count}({string.Join(",", plan.Remove)})（应为 1 / b）");
+
+        // 9 全部关闭：列表为空且未触及 limit → 全删
+        plan = ConversationSync.Plan(two, [], 8, limit);
+        lines.Add($"9 allClosed=> remove={plan.Remove.Count}（应为 2）");
+
+        // 10 列表正好等于 limit（可能被截断）→ 一律不删，否则会误删界面上还看得见的旧会话
+        var twenty = new HashSet<string>(Enumerable.Range(1, 20).Select(i => "s" + i), StringComparer.Ordinal);
+        var listed20 = Enumerable.Range(1, 20).Select(i => C("s" + i)).ToList();
+        plan = ConversationSync.Plan(twenty, listed20, 8, limit);
+        lines.Add($"10 atLimit=> remove={plan.Remove.Count}（应为 0：列表可能被截断）");
+
+        // 11 会话数刚超过 limit：老的那些不在返回里，也不能删
+        plan = ConversationSync.Plan(twenty, listed20, 8, limit);
+        lines.Add($"11 truncatedByLimit=> remove={plan.Remove.Count}（应为 0）");
+
+        // 12 关闭的同时新开一个：一边删一边订
+        plan = ConversationSync.Plan(two, [C("a"), C("c")], 8, limit);
+        lines.Add($"12 closeAndOpen=> remove={plan.Remove.Count}({string.Join(",", plan.Remove)}) " +
+                  $"attach={plan.Attach.Count}({string.Join(",", plan.Attach.Select(a => a.Id))})（应 1/b 与 1/c）");
+
+        // 13 真实目录里当前这个 IDE 的会话数（只读，仅作参考）
+        var scanned = IdeInstanceScanner.ScanAlive();
+        lines.Add("");
+        lines.Add($"当前存活实例 {scanned.Count} 个");
+
+        foreach (var instance in scanned.Take(3))
+        {
+            lines.Add($"  pid={instance.Pid} cwd={instance.Cwd}");
+        }
+    }
+    catch (Exception error)
+    {
+        lines.Add("[error] " + error);
+    }
+
+    File.WriteAllText(log, string.Join(Environment.NewLine, lines));
+    return;
+}
+
+if (args.Contains("--errorcheck"))
+{
+    // 自检：报错/重试状态的解析与显示。IDE 停在「重试」时 Desk 以前完全看不到。
+    var log = Path.Combine(AppPaths.StateDirectory, "errorcheck.log");
+    var lines = new List<string>();
+
+    try
+    {
+        var none = (System.Text.Json.Nodes.JsonNode?)null;
+        var scalar = System.Text.Json.Nodes.JsonNode.Parse("\"上下文过长，请压缩后重试\"");
+        var objectForm = System.Text.Json.Nodes.JsonNode.Parse("""
+        {"code":3012,"message":"maximum context length exceeded","requestId":"r1","traceId":"","data":{}}
+        """);
+        var noMessage = System.Text.Json.Nodes.JsonNode.Parse("""
+        {"code":500,"data":{"detail":"upstream timeout"}}
+        """);
+
+        lines.Add($"1 null=> {IdeConnection.ParseError(none) ?? "(null)"}（应为 (null)）");
+        lines.Add($"2 string=> {IdeConnection.ParseError(scalar)}");
+        lines.Add($"3 object=> {IdeConnection.ParseError(objectForm)}（应带 code 3012）");
+        lines.Add($"4 noMessage=> {IdeConnection.ParseError(noMessage)}（应从 data 兜底）");
+
+        var hasCode = IdeConnection.ParseError(objectForm)?.Contains("3012") == true;
+        var hasText = IdeConnection.ParseError(scalar)?.Contains("上下文过长") == true;
+        var fallback = IdeConnection.ParseError(noMessage)?.Contains("timeout") == true;
+
+        lines.Add("");
+        lines.Add($"parsedScalar={hasText}");
+        lines.Add($"parsedObjectWithCode={hasCode}");
+        lines.Add($"dataFallback={fallback}");
+
+        // 消息层：正文为空、只有 error 的 system 消息要变成 error 片段（否则会被当空消息跳过）。
+        var systemMessage = System.Text.Json.Nodes.JsonNode.Parse("""
+        {"id":"sys-1","messageType":"system","content":"","error":{"code":3012,"message":"maximum context length exceeded"}}
+        """)!.AsObject();
+
+        var errorText = IdeConnection.ParseError(systemMessage["error"]);
+        var part = new MessagePart(MessagePart.KindError, errorText ?? "");
+
+        lines.Add($"systemMessageBecomesErrorPart={part.Kind == MessagePart.KindError && part.Text.Length > 0}");
+
+        File.WriteAllText(log, string.Join(Environment.NewLine, lines));
+    }
+    catch (Exception error)
+    {
+        File.WriteAllText(log, "failed: " + error);
+    }
+
     return;
 }
 
@@ -511,6 +739,9 @@ if (args.Contains("--identitycheck"))
 
 InstallExceptionHooks();
 
+// 消息抓包日志：把每条从 IDE 收到的消息落到 exe 同目录的 messages.log（按天滚动）。
+MessageLog.Init();
+
 // 决定这次是否允许崩溃自动重启（自检模式、熔断状态下会拒绝）。必须在建窗口之前。
 if (!CrashGuard.OnStartup())
 {
@@ -922,6 +1153,69 @@ void WireChecks(DeskWindow desk, Window window, string[] args)
         };
     }
 
+    if (args.Contains("--themecheck"))
+    {
+        // 自检：Fluent 2 的主题资源是否真的可用（找不到就会退回兜底色，界面会显得脏），
+        // 顺带离屏渲染一张 PNG，便于肉眼核对观感。
+        window.Opened += async (_, _) =>
+        {
+            await Task.Delay(1500);
+
+            try
+            {
+                var text = desk.DescribeTheme();
+                var shot = desk.SaveScreenshot(Path.Combine(AppPaths.StateDirectory, "ui-shot.png"));
+
+                File.WriteAllText(
+                    Path.Combine(AppPaths.StateDirectory, "themecheck.log"),
+                    text + Environment.NewLine + "shot=" + shot);
+            }
+            catch (Exception error)
+            {
+                AppLog.Error("themecheck", error);
+            }
+
+            FinishCheck();
+        };
+    }
+
+    if (args.Contains("--convwatchcheck"))
+    {
+        // 自检：定期刷新会话列表的循环是否真的在跑（同时确认不会重复 attach）。
+        window.Opened += async (_, _) =>
+        {
+            var log = Path.Combine(AppPaths.StateDirectory, "convwatchcheck.log");
+
+            try
+            {
+                // 等首次连接 + 两轮 5 秒刷新。
+                await Task.Delay(13000);
+
+                var text = desk.DescribeConversationRefreshes();
+                var counts = System.Text.RegularExpressions.Regex
+                    .Matches(text, @"refreshCount=(\d+)")
+                    .Select(m => int.Parse(m.Groups[1].Value))
+                    .ToList();
+
+                File.WriteAllText(log, string.Join(Environment.NewLine,
+                    text,
+                    "",
+                    $"第一次刷新至少 1 次、13 秒内应已刷新 3 次左右（首次 + 5s + 10s）",
+                    $"minRefresh={(counts.Count == 0 ? 0 : counts.Min())}",
+                    $"loopAlive={(counts.Count > 0 && counts.Min() >= 3)}",
+                    "--- 界面 ---",
+                    desk.Describe()));
+            }
+            catch (Exception error)
+            {
+                AppLog.Error("convwatchcheck", error);
+                File.WriteAllText(log, "failed: " + error);
+            }
+
+            FinishCheck();
+        };
+    }
+
     if (args.Contains("--fontcheck"))
     {
         // 自检：字号与基线高来自 DeskTheme，字体家族要等平台起来才问得到。
@@ -967,10 +1261,31 @@ void WireChecks(DeskWindow desk, Window window, string[] args)
 
                 var withQuestion = desk.DescribeTabForCheck(999999);
 
+                // 关掉一个会话：会话 tab 必须跟着消失（这是「IDE 里关掉会话」的界面同步那一半）。
+                desk.RemoveFakeConversationForCheck("check-c");
+                await Task.Delay(900);
+
+                var afterClose = desk.DescribeTabForCheck(999999);
+
+                // 再模拟一次「上下文超限、等重试」：错误条必须出现，标题要带「出错」。
+                desk.InjectFakeErrorForCheck(999999, "check-b", "maximum context length exceeded（code 3012）");
+                await Task.Delay(900);
+
+                var withError = desk.DescribeErrorBannerForCheck(999999);
+
+                // 错误消失后条也要收起来（否则一直在界面上误报）。
+                desk.InjectFakeErrorForCheck(999999, "check-b", null);
+                await Task.Delay(900);
+
+                var afterRecover = desk.DescribeErrorBannerForCheck(999999);
+
                 File.WriteAllText(log, string.Join(Environment.NewLine,
                     "--- 会话 A（默认选中） ---", first,
                     "--- 切到会话 B ---", second,
-                    "--- 会话 B + 一个提问 ---", withQuestion));
+                    "--- 会话 B + 一个提问 ---", withQuestion,
+                    "--- 关掉会话 C 之后 ---", afterClose,
+                    "--- 模拟上下文超限（等重试）---", withError,
+                    "--- 错误消除之后 ---", afterRecover));
             }
             catch (Exception error)
             {

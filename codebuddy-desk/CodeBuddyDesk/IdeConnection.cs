@@ -32,6 +32,11 @@ public sealed class IdeConnection : IAsyncDisposable
     private long _nextId;
     private Task? _loop;
 
+    /// <summary>上一次拉到的会话数；只在变化时记日志，避免每轮刷新都刷屏。</summary>
+    private int _lastListedCount = -1;
+
+    private int _refreshCount;
+
     public IdeConnection(IdeInstance instance, DeskModel model)
     {
         _instance = instance;
@@ -41,6 +46,12 @@ public sealed class IdeConnection : IAsyncDisposable
     public IdeInstance Instance => _instance;
 
     public bool IsConnected { get; private set; }
+
+    /// <summary>
+    /// 成功拉过几次会话列表。自检用来确认「定期刷新确实在跑」——
+    /// 正常运行时只有数量变化才写日志，所以光看日志证明不了循环活着。
+    /// </summary>
+    public int ConversationRefreshCount => Volatile.Read(ref _refreshCount);
 
     public void Start() => _loop ??= Task.Run(() => RunAsync(_stop.Token));
 
@@ -125,9 +136,78 @@ public sealed class IdeConnection : IAsyncDisposable
         IsConnected = true;
         _model.MarkConnected(_instance, true);
 
-        // 先拿会话列表，再把每一个都订阅上（IDE 一条连接最多 8 个）。
-        var list = await RequestAsync("conversation/list", new JsonObject { ["limit"] = 20 }, TimeSpan.FromSeconds(8), cancellationToken)
-            .ConfigureAwait(false);
+        // 先拿一次会话列表，把已有的都订阅上。
+        await RefreshConversationsAsync(cancellationToken).ConfigureAwait(false);
+
+        // 连接存活期间定期刷新会话列表：运行中新开的会话 IDE 不会主动推给我们，
+        // 「conversation/list」只在建连时拉一次的话，新会话永远不会出现在界面上。
+        // 这个循环与读循环并发跑，读循环结束（IDE 那边断了）就一起停。
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var watchLoop = Task.Run(() => WatchConversationsAsync(lifetime.Token), lifetime.Token);
+
+        try
+        {
+            // 连接的生命周期就是读循环的生命周期：它返回说明 IDE 那边断了。
+            await readLoop.ConfigureAwait(false);
+        }
+        finally
+        {
+            lifetime.Cancel();
+
+            // 等刷新循环退出（它发请求时带超时，所以这里不会卡很久）。
+            try { await watchLoop.WaitAsync(TimeSpan.FromSeconds(12)).ConfigureAwait(false); }
+            catch (Exception) { }
+        }
+
+        throw new IOException("IDE 关闭了连接");
+    }
+
+    /// <summary>
+    /// 定期重新拉会话列表，把新出现的会话订阅上。间隔取 5 秒：
+    /// 比实例扫描（3 秒）温和一些，而新建会话到出现在标签里最多也就差这么久。
+    /// </summary>
+    private async Task WatchConversationsAsync(CancellationToken cancellationToken)
+    {
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(5), cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+
+            try
+            {
+                await RefreshConversationsAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (Exception error)
+            {
+                // 单次刷新失败不该结束循环：连接可能只是短暂繁忙。
+                AppLog.Error($"conv-refresh[{_instance.Pid}]", error);
+            }
+        }
+    }
+
+    /// <summary>一次拉取最多要多少个会话；同时作为「列表是否被截断」的判断依据。</summary>
+    private const int ConversationListLimit = 20;
+
+    /// <summary>
+    /// 拉一次会话列表：更新标题、登记新会话、订阅还没订阅的、清掉已被 IDE 关闭的。
+    ///
+    /// 删除要谨慎：<c>conversation/list</c> 带 <c>limit</c>，会话多于 limit 个时更早的本来就不在返回里。
+    /// 所以只有「返回数量小于 limit」才敢判断删除，否则会把界面上还看得见的旧会话误删。
+    /// </summary>
+    private async Task RefreshConversationsAsync(CancellationToken cancellationToken)
+    {
+        var list = await RequestAsync("conversation/list", new JsonObject { ["limit"] = ConversationListLimit },
+            TimeSpan.FromSeconds(8), cancellationToken).ConfigureAwait(false);
 
         var conversations = new List<(string Id, string Title)>();
 
@@ -142,17 +222,76 @@ public sealed class IdeConnection : IAsyncDisposable
             }
         }
 
-        _model.SetConversations(_instance, conversations);
+        // 注意：这里不再因为「列表为空」就提前返回。
+        // 关掉最后一个会话时列表正好是空的，提前返回就永远同步不到删除。
+        Interlocked.Increment(ref _refreshCount);
 
-        foreach (var (id, _) in conversations.Take(MaxSubscriptions))
+        // 只在数量变化时记一行：能确认「定期拉取在跑」，又不会每 5 秒刷一条日志。
+        if (_lastListedCount != conversations.Count)
         {
-            await AttachAsync(id, cancellationToken).ConfigureAwait(false);
+            AppLog.Info("conv-refresh", $"会话数 {_lastListedCount} -> {conversations.Count}");
+            _lastListedCount = conversations.Count;
         }
 
-        // 连接的生命周期就是读循环的生命周期：它返回说明 IDE 那边断了。
-        await readLoop.ConfigureAwait(false);
+        _model.SetConversations(_instance, conversations);
 
-        throw new IOException("IDE 关闭了连接");
+        // 只挑还没订阅的；到上限就放弃新的，绝不为此断开用户正在看的会话。
+        var plan = ConversationSync.Plan(_subscribed, conversations, MaxSubscriptions, ConversationListLimit);
+
+        if (plan.Truncated)
+        {
+            AppLog.Info("conv-new", $"已有 {_subscribed.Count} 个订阅，达到 {MaxSubscriptions} 上限，新会话暂不订阅");
+        }
+
+        foreach (var id in plan.Remove)
+        {
+            _subscribed.Remove(id);
+            _model.RemoveConversation(_instance, id);
+
+            // 退订也要告诉 IDE，否则这条管道的订阅名额一直被占着（上限只有 8 个）。
+            // 用 None 而不是 _stop.Token：连接正在释放时那个令牌已经失效，会让 detach 白跑。
+            AppLog.Run("conv-close", async () =>
+            {
+                try
+                {
+                    await RequestAsync("conversation/detach", new JsonObject { ["conversationId"] = id },
+                        TimeSpan.FromSeconds(5), CancellationToken.None).ConfigureAwait(false);
+                }
+                catch (Exception)
+                {
+                    // detach 失败不影响本地清理。
+                }
+            });
+
+            AppLog.Info("conv-close", $"会话已关闭 conv={id}，已从界面移除");
+        }
+
+        // 一个会话都不剩：删完就结束，不用再走订阅。
+        if (conversations.Count == 0) return;
+
+        if (plan.Truncated)
+        {
+            AppLog.Info("conv-new", $"已有 {_subscribed.Count} 个订阅，达到 {MaxSubscriptions} 上限，新会话暂不订阅");
+        }
+
+        foreach (var (id, title) in plan.Attach)
+        {
+            AppLog.Info("conv-new", $"发现新会话 conv={id} title={title}");
+
+            try
+            {
+                await AttachAsync(id, cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception error)
+            {
+                // 一个会话订阅失败不该拖垮其它的。
+                AppLog.Error($"attach-new[{_instance.Pid}]", error, $"conv={id}");
+            }
+        }
     }
 
     private async Task ReadLoopAsync(StreamReader reader, CancellationToken cancellationToken)
@@ -393,6 +532,16 @@ public sealed class IdeConnection : IAsyncDisposable
         var parts = MessageParts.Parse(message["content"]);
         var streaming = role == "assistant" && (message["pending"]?.GetValue<bool>() ?? false);
 
+        // 报错消息的正文是空的，真正的内容在 error 里（IDE 侧 messageType="system" 那种）。
+        // 不转成片段的话，界面会把它当空消息跳过，用户就只看到「对话停住了」。
+        if (parts.Count == 0 && ParseError(message["error"]) is { Length: > 0 } failure)
+        {
+            parts = [new MessagePart(MessagePart.KindError, failure)];
+        }
+
+        // 抓包：原始 content + 解析出的片段同时落盘，显示歪了就能直接对照是哪一层的问题。
+        MessageLog.Write(_instance.Pid, conversationId, id, role, message["content"], parts, streaming);
+
         // 正文用摊平文本保存（dump/自检用），界面按 parts 渲染。
         _model.UpsertMessage(_instance, conversationId, id, role, MessageParts.Flatten(parts), streaming, parts);
     }
@@ -435,7 +584,42 @@ public sealed class IdeConnection : IAsyncDisposable
             }
         }
 
-        _model.ApplyState(_instance, conversationId, activity, inflight, pending, ParseQuestions(state));
+        _model.ApplyState(_instance, conversationId, activity, inflight, pending, ParseQuestions(state), ParseError(state["error"]));
+    }
+
+    /// <summary>
+    /// 解析 <c>state.error</c> 或消息上的 <c>error</c>。
+    ///
+    /// IDE 侧有两种形态，都要能读：
+    ///   · 字符串（少数地方直接给一句话）；
+    ///   · 对象 <c>{ code, message, requestId, traceId, data }</c>（IDE 内部 Iti() 造的就是这个形状）。
+    /// 只取一句能看的说明，code 有值就附在后面 —— 上下文超限这类问题靠它区分。
+    /// </summary>
+    internal static string? ParseError(JsonNode? node)
+    {
+        if (node is null) return null;
+
+        if (node is JsonValue scalar)
+        {
+            return scalar.TryGetValue<string>(out var text) && !string.IsNullOrWhiteSpace(text) ? text.Trim() : null;
+        }
+
+        if (node is not JsonObject error) return null;
+
+        var message = error["message"]?.GetValue<string>();
+
+        if (string.IsNullOrWhiteSpace(message))
+        {
+            // 没有 message 就退到 data / 整体，总比什么都不显示强。
+            message = error["data"]?.ToJsonString() ?? error.ToJsonString();
+        }
+
+        message = message?.Trim();
+        if (string.IsNullOrWhiteSpace(message)) return null;
+
+        var code = error["code"] is JsonValue codeNode && codeNode.TryGetValue<int>(out var number) ? number : (int?)null;
+
+        return code is null or 0 ? message : $"{message}（code {code}）";
     }
 
     /// <summary>

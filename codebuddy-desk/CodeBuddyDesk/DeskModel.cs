@@ -65,6 +65,31 @@ public sealed class DeskModel
         }
     }
 
+    /// <summary>
+    /// 删掉一个实例（IDE 进程退出时）。不删的话界面会一直留着一个永远「未连接」的空标签，
+    /// 因为 <see cref="SyncTabs"/> 只按快照里的 pid 增删。
+    /// </summary>
+    public void RemoveInstance(int pid)
+    {
+        lock (_gate)
+        {
+            if (_instances.Remove(pid)) _revision++;
+        }
+    }
+
+    /// <summary>
+    /// 删掉一个会话（IDE 里被关闭了）。不删的话界面上会一直留着一个点不开的空会话页。
+    /// </summary>
+    public void RemoveConversation(IdeInstance instance, string conversationId)
+    {
+        lock (_gate)
+        {
+            if (!_instances.TryGetValue(instance.Pid, out var state)) return;
+
+            if (state.Conversations.Remove(conversationId)) _revision++;
+        }
+    }
+
     public void SetConversations(IdeInstance instance, IEnumerable<(string Id, string Title)> conversations)
     {
         lock (_gate)
@@ -196,7 +221,8 @@ public sealed class DeskModel
         string activity,
         bool hasInflight,
         IReadOnlyList<ApprovalSnapshot> pending,
-        IReadOnlyList<QuestionSnapshot>? questions = null)
+        IReadOnlyList<QuestionSnapshot>? questions = null,
+        string? error = null)
     {
         lock (_gate)
         {
@@ -212,11 +238,14 @@ public sealed class DeskModel
             var sameQuestions = conversation.Questions.Count == questions.Count
                 && conversation.Questions.Zip(questions).All(q => q.First.RequestId == q.Second.RequestId);
 
+            var normalized = string.IsNullOrWhiteSpace(error) ? null : error.Trim();
+
             if (conversation.Activity == activity && conversation.HasInflight == hasInflight
-                && samePending && sameQuestions) return;
+                && samePending && sameQuestions && conversation.Error == normalized) return;
 
             conversation.Activity = activity;
             conversation.HasInflight = hasInflight;
+            conversation.Error = normalized;
 
             if (!samePending)
             {
@@ -266,7 +295,8 @@ public sealed class DeskModel
                         conversation.HasInflight,
                         messages,
                         [.. conversation.Pending],
-                        [.. conversation.Questions]));
+                        [.. conversation.Questions],
+                        conversation.Error));
                 }
 
                 instances.Add(new InstanceSnapshot(
@@ -331,6 +361,9 @@ public sealed class DeskModel
         public string Title { get; set; } = "";
         public string Activity { get; set; } = "unknown";
         public bool HasInflight { get; set; }
+
+        /// <summary>这一轮的异常说明；null 表示没有错误。</summary>
+        public string? Error { get; set; }
         public List<ApprovalSnapshot> Pending { get; } = [];
 
         /// <summary>待回答的提问（A/B/C 这类选择）。与 Pending 一样不参与消息裁剪。</summary>

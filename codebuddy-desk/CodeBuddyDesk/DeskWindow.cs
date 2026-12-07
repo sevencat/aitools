@@ -26,9 +26,10 @@ public sealed class DeskWindow
 
     private readonly OctopusHostRunner _host;
     private readonly Label _hostLine = new Label().Text("Octopus：未启动");
-    private readonly Button _hostButton = new Button().Content("启动 Octopus");
+    // 工具栏用短标签：窄窗口下「停止 Octopus」「手机扫码配对」会把整行挤成两行。
+    private readonly Button _hostButton = new Button().Content("启动");
     private readonly Button _relayButton = new Button().Content("连中继");
-    private readonly Button _qrButton = new Button().Content("手机扫码配对");
+    private readonly Button _qrButton = new Button().Content("扫码");
     private readonly Label _relayLine = new Label().Text("中继：未连接");
     private readonly StackPanel _pairing = new StackPanel().Spacing(4);
 
@@ -43,6 +44,15 @@ public sealed class DeskWindow
     private readonly AutoContinueEngine _autoContinue = new();
 
     private Window? _owner;
+
+    /// <summary>实例层标签条的底色（Material Blue 700）。</summary>
+    private static readonly IBrush TabBarBrush = new SolidColorBrush(Color.Parse("#0F6CBD"));
+
+    /// <summary>会话层标签条的底色（Material Teal 700）。和实例层的蓝拉开色相，一眼分出层级。</summary>
+    private static readonly IBrush ConversationBarBrush = new SolidColorBrush(Color.Parse("#0F766E"));
+
+    /// <summary>标签条未选中项的文字：白色但压暗，别和选中项抢。</summary>
+    private static readonly IBrush TabIdleText = new SolidColorBrush(Color.FromArgb(0xB4, 0xFF, 0xFF, 0xFF));
 
     private readonly TabControl _tabs = new TabControl();
     private readonly Dictionary<int, InstanceTab> _tabByPid = new();
@@ -77,7 +87,7 @@ public sealed class DeskWindow
         // 手机竖屏那种尺寸：窄、高，输入框贴底，中间消息区自动撑满剩余空间。
         _nameBox.Text(_settings.DisplayName);
 
-        _hostButton.Content(_host.IsRunning ? "停止主机" : "启动主机");
+        _hostButton.Content(_host.IsRunning ? "停止" : "启动");
         _relayButton.Content("连中继");
 
         // 用 WrapPanel：窗口再窄也只是换行，不会把按钮挤没。
@@ -89,7 +99,6 @@ public sealed class DeskWindow
                 _relayButton,
                 _qrButton,
                 new Button().Content("更多").OnClick(ShowMoreMenu));
-
         // WrapPanel 没有 Spacing，按钮间距用 Margin 撑。
         foreach (var button in _toolbar.Children)
         {
@@ -128,6 +137,12 @@ public sealed class DeskWindow
         var statusPanel = statusBar;
         var tabs = _tabs;
 
+        // 实例标签条做成整条蓝底（截图那种），所以要清掉 TabControl 自己的底与内边距，
+        // 否则 Fluent 会在蓝条外面再套一圈浅灰圆角底，蓝条就缩成一个小方块。
+        _tabs.Background = TabBarBrush;
+        _tabs.Padding = new Thickness(0);
+        _tabs.BorderThickness = new Thickness(0);
+
         // 工具栏与下面之间拉一条线，把「操作」和「状态/内容」分开。
         var toolbarRule = new Divider { Margin = new Thickness(0, 0, 0, 8) };
 
@@ -152,6 +167,8 @@ public sealed class DeskWindow
             .Padding(10)
             .Content(root);
 
+        // Fluent 2 的层次：窗口底一档、卡片再亮一档。不设背景时默认是纯白/纯黑，卡片就没了浮起感。
+        window.Background = DeskTheme.WindowBackground;
         window.Icon = LoadAppIcon();
         ApplyTabStyles(window);
 
@@ -161,54 +178,147 @@ public sealed class DeskWindow
     }
 
     /// <summary>
-    /// 两层标签页的样式。标签页的 class（instance / conversation）在创建 TabItem 时打上，
-    /// 这里只管外观，不碰行为。
+    /// 两层标签页的外观，Material 风格，两层同一套样子、只换底色：
+    ///
+    /// 实例层：整条蓝底（Material Blue 700）、白字，选中项底部一条白色指示条；
+    /// 会话层：同款横条，底色换成 teal（Material Teal 700），字号小一号。
+    ///
+    /// 两层都用「整条底色 + 白色下划线」，色相拉开（蓝 / 青绿），层级一眼能分出来。
+    ///
+    /// 用自定义 <see cref="DelegateControlTemplate"/> 而不是改主题：Fluent 2 的 TabItem 模板
+    /// 里没有「底部指示条」这个部件，靠 Style 的属性 setter 做不出来。
     /// </summary>
     private static void ApplyTabStyles(Window window)
     {
-        // 两层标签页要能一眼看出从属关系：
-        //   实例层 = 主层级（大一号、加粗、留白多，选中转主题蓝）；
-        //   会话层 = 次级（小一号、紧凑、灰字，选中转主题蓝并加粗）。
-        var accent = new SolidColorBrush(Color.Parse("#1F6FEB"));
-        var muted = new SolidColorBrush(Color.Parse("#5A6472"));
+        var white = Brushes.White;
 
         window.Styles.Add(new Style(x => x.OfType<TabItem>().Class("instance"))
         {
             Setters =
             {
-                new Setter(TemplatedControl.FontSizeProperty, 15.0),
-                new Setter(TemplatedControl.FontWeightProperty, FontWeight.SemiBold),
-                new Setter(TemplatedControl.PaddingProperty, new Thickness(14, 7)),
-                new Setter(TemplatedControl.MinHeightProperty, 34.0),
-                new Setter(Layoutable.MarginProperty, new Thickness(0, 0, 4, 0)),
+                // tab 自身透明：底色由 TabControl 提供，这样多个 tab 看起来是一条连续的色带。
+                new Setter(TemplatedControl.TemplateProperty, new DelegateControlTemplate(control =>
+                    BuildTabChrome(
+                        control,
+                        background: Brushes.Transparent,
+                        indicator: white,
+                        indicatorHeight: 3,
+                        idleForeground: TabIdleText,
+                        activeForeground: white,
+                        fontSize: 14,
+                        bold: true,
+                        padding: new Thickness(16, 7)))),
+                new Setter(TemplatedControl.PaddingProperty, new Thickness(16, 7)),
+                new Setter(TemplatedControl.MinHeightProperty, 38.0),
+                new Setter(Layoutable.MarginProperty, new Thickness(0)),
             }
-        });
-
-        window.Styles.Add(new Style(x => x.OfType<TabItem>().Class("instance").Class(":selected"))
-        {
-            Setters = { new Setter(TemplatedControl.ForegroundProperty, accent) }
         });
 
         window.Styles.Add(new Style(x => x.OfType<TabItem>().Class("conversation"))
         {
             Setters =
             {
-                new Setter(TemplatedControl.FontSizeProperty, DeskTheme.FontSizeSmall),
-                new Setter(TemplatedControl.ForegroundProperty, muted),
-                new Setter(TemplatedControl.PaddingProperty, new Thickness(10, 4)),
-                new Setter(TemplatedControl.MinHeightProperty, 26.0),
-                new Setter(Layoutable.MarginProperty, new Thickness(0, 0, 2, 0)),
+                new Setter(TemplatedControl.TemplateProperty, new DelegateControlTemplate(control =>
+                    BuildTabChrome(
+                        control,
+                        background: Brushes.Transparent,
+                        indicator: white,
+                        indicatorHeight: 3,
+                        idleForeground: TabIdleText,
+                        activeForeground: white,
+                        fontSize: DeskTheme.FontSizeSmall,
+                        bold: false,
+                        padding: new Thickness(12, 5)))),
+                new Setter(TemplatedControl.PaddingProperty, new Thickness(12, 5)),
+                new Setter(TemplatedControl.MinHeightProperty, 30.0),
+                new Setter(Layoutable.MarginProperty, new Thickness(0)),
             }
         });
+    }
 
-        window.Styles.Add(new Style(x => x.OfType<TabItem>().Class("conversation").Class(":selected"))
+    /// <summary>
+    /// TabItem 的骨架：底 + 居中文字 + 底部指示条。
+    /// 指示条只在选中时显示，颜色与文字颜色随 <see cref="TabItem.IsSelected"/> 切换。
+    /// </summary>
+    private static Control BuildTabChrome(
+        TemplatedControl control,
+        IBrush background,
+        IBrush indicator,
+        double indicatorHeight,
+        IBrush idleForeground,
+        IBrush activeForeground,
+        double fontSize,
+        bool bold,
+        Thickness padding)
+    {
+        var tab = control as TabItem;
+        var theme = control as TemplatedControl;
+
+        var text = new TextBlock
         {
-            Setters =
+            FontSize = fontSize,
+            FontWeight = bold ? FontWeight.SemiBold : FontWeight.Normal,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            VerticalAlignment = VerticalAlignment.Center,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            Foreground = idleForeground,
+            Text = tab?.Header?.ToString() ?? "",
+        };
+
+        var underline = new Border
+        {
+            Background = indicator,
+            Height = indicatorHeight,
+            IsVisible = false,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            VerticalAlignment = VerticalAlignment.Bottom,
+            Margin = new Thickness(6, 0),
+        };
+
+        // 指示条压在文字下方：用 Grid 叠一层，文字区留出指示条的高度，
+        // 这样选中/未选中切换时文字不会上下跳。
+        var content = new Grid
+        {
+            RowDefinitions = new RowDefinitions("*,Auto"),
+            Children =
             {
-                new Setter(TemplatedControl.ForegroundProperty, accent),
-                new Setter(TemplatedControl.FontWeightProperty, FontWeight.SemiBold),
+                text,
+                underline,
+            },
+        };
+
+        Grid.SetRow(text, 0);
+        Grid.SetRow(underline, 1);
+
+        var host = new Border
+        {
+            Background = background,
+            Padding = padding,
+            Child = content,
+        };
+
+        if (tab is not null)
+        {
+            void Sync()
+            {
+                var selected = tab.IsSelected;
+                text.Foreground = selected ? activeForeground : idleForeground;
+                underline.IsVisible = selected;
+                text.FontWeight = selected || bold ? FontWeight.SemiBold : FontWeight.Normal;
             }
-        });
+
+            Sync();
+
+            // 模板只在创建时构建一次，选中状态变化要自己跟。
+            tab.PropertyChanged += (_, e) =>
+            {
+                if (e.Property == TabItem.IsSelectedProperty) Sync();
+                else if (e.Property == HeaderedContentControl.HeaderProperty) text.Text = tab.Header?.ToString() ?? "";
+            };
+        }
+
+        _ = theme;
+        return host;
     }
 
     /// <summary>窗口图标：嵌在程序里的 app.ico（同一份也作为 exe 图标）。</summary>
@@ -335,10 +445,20 @@ public sealed class DeskWindow
 
     private void Start()
     {
-        RefreshInstances();
+        SyncInstances();
 
         var timer = new DispatcherTimer().IntervalMs(250).OnTick(SafeRefresh);
         timer.Start();
+
+        // 每 3 秒扫一次实例目录：新打开的 IDE 会自动出现在标签里，关掉的会被清掉。
+        // 只做增量（不重复 attach），所以这个频率不会打扰 IDE。
+        var scanTimer = new DispatcherTimer().IntervalMs(3000).OnTick(() =>
+            AppLog.Run("scan", () =>
+            {
+                SyncInstances();
+                return Task.CompletedTask;
+            }));
+        scanTimer.Start();
 
         // 每 5 秒评估一次「空闲且 bd ready 有任务」；bd 本身有缓存，不会每 5 秒起进程。
         var autoTimer = new DispatcherTimer().IntervalMs(5000).OnTick(() => AppLog.Run("auto-continue", AutoContinueTickAsync));
@@ -475,33 +595,106 @@ public sealed class DeskWindow
         }
     }
 
-    private void RefreshInstances()
+    /// <summary>
+    /// 扫描实例目录并与现有连接对齐。每 3 秒由定时器调一次，所以默认只做增量：
+    /// 新实例接上、退出的清掉，其余原样不动（不会重复 attach）。
+    /// </summary>
+    private void SyncInstances(bool forceReconnect = false)
     {
-        foreach (var connection in _connections)
-        {
-            // 即发即忘的 Dispose 也会抛（管道已关闭等），必须单个兜住，否则一个实例拖垮整轮刷新。
-            AppLog.Run("dispose-connection", async () => await connection.DisposeAsync());
-        }
-
-        _connections.Clear();
+        IReadOnlyList<IdeInstance> scanned;
 
         try
         {
-            foreach (var instance in IdeInstanceScanner.ScanAlive())
-            {
-                var connection = new IdeConnection(instance, _model);
-                connection.Start();
-                _connections.Add(connection);
-            }
+            scanned = IdeInstanceScanner.ScanAlive();
         }
         catch (Exception error)
         {
             AppLog.Error("scan", error, "扫描 IDE 实例失败");
+            return;
         }
 
-        _renderedRevision = -1;
-        SafeRefresh();
+        var plan = InstanceSync.Plan(
+            [.. _connections.Select(c => c.Instance)],
+            scanned,
+            IdeInstanceScanner.IsAlive,
+            forceReconnect);
+
+        if (plan.IsEmpty) return;
+
+        var removed = new HashSet<int>();
+
+        foreach (var pid in plan.Remove)
+        {
+            var connection = _connections.FirstOrDefault(c => c.Instance.Pid == pid);
+            if (connection is null) continue;
+
+            AppLog.Run("dispose-connection", async () => await connection.DisposeAsync());
+            _connections.Remove(connection);
+
+            // 进程真的没了：连模型里的标签一起清掉，否则留个永远「未连接」的空页。
+            _model.RemoveInstance(pid);
+            removed.Add(pid);
+
+            AppLog.Info("scan", $"实例已退出 pid={pid}，移除");
+        }
+
+        foreach (var instance in plan.Reconnect)
+        {
+            var stale = _connections.FirstOrDefault(c => c.Instance.Pid == instance.Pid);
+            if (stale is not null)
+            {
+                AppLog.Run("dispose-connection", async () => await stale.DisposeAsync());
+                _connections.Remove(stale);
+
+                // 重连不清模型：同一个 IDE 重启后历史还在原地。
+                AppLog.Info("scan", $"实例端点已变 pid={instance.Pid}，重新连接");
+            }
+
+            ConnectInstance(instance);
+        }
+
+        foreach (var instance in plan.Connect) ConnectInstance(instance);
+
+        if (plan.Connect.Count + plan.Reconnect.Count + removed.Count > 0)
+        {
+            _renderedRevision = -1;
+            SafeRefresh();
+        }
     }
+
+    private void ConnectInstance(IdeInstance instance)
+    {
+        if (_connections.Any(c => c.Instance.Pid == instance.Pid)) return;
+
+        try
+        {
+            // 先登记到模型，标签页立刻出现。
+            // 否则要等首次连接尝试有结果（最长 5 秒）才有模型条目——连不上就永远看不到这个实例，
+            // 用户只会觉得「明明开了新 IDE，这里什么都没发生」。
+            _model.MarkConnected(instance, false, "连接中…");
+
+            var connection = new IdeConnection(instance, _model);
+            connection.Start();
+            _connections.Add(connection);
+
+            AppLog.Info("scan", $"已接入实例 pid={instance.Pid} cwd={instance.Cwd}");
+        }
+        catch (Exception error)
+        {
+            AppLog.Error("scan", error, $"接入实例失败 pid={instance.Pid}");
+        }
+    }
+
+    /// <summary>自检用：各实例的会话列表刷新次数，用来确认定期刷新循环确实在跑。</summary>
+    public string DescribeConversationRefreshes() =>
+        _connections.Count == 0
+            ? "(没有连接)"
+            : string.Join(Environment.NewLine,
+                _connections.Select(c =>
+                    $"pid={c.Instance.Pid} connected={c.IsConnected} refreshCount={c.ConversationRefreshCount}"));
+
+    /// <summary>手动「刷新」：全部断开重连（会重新 attach，正常情况下不需要，定时扫描已经覆盖）。</summary>
+    private void RefreshInstances() => SyncInstances(forceReconnect: true);
 
     // ------------------------------------------------------------------ 刷新界面
 
@@ -614,13 +807,23 @@ public sealed class DeskWindow
     private InstanceTab CreateTab(int pid)
     {
         // 会话改成内嵌标签页：一个实例一页，页内每个会话再各占一个 tab。
-        var conversations = new TabControl();
+        // 底色由 TabControl 提供（teal 横条），tab 自身透明才能连成一条色带。
+        var conversations = new TabControl
+        {
+            Background = ConversationBarBrush,
+            Padding = new Thickness(0),
+            BorderThickness = new Thickness(0),
+        };
 
-        var statusLine = new Label().Text("");
-        var input = new TextBox();
+        // 不再有「● 已连接 · cwd · N 个对话」那行：它占用一行高度，信息却几乎不变。
+        // 连接失败仍然可见——tab 标题会带「未连接」，会话里也会出现错误条。
 
-        var headerLabel = new Label().Text("IDE").Bold();
-        var tab = new InstanceTab(pid, headerLabel, statusLine, conversations, input);
+        // 输入框要有提示语，否则空着的时候就是一块无意义的白色方块。
+        var input = new TextBox { PlaceholderText = "输入消息…（Enter 发送）" };
+
+        // Header 用字符串而不是控件：自定义模板要按选中状态控制文字颜色，
+        // 字符串能直接被模板里的 TextBlock 绑定，控件对象则要额外处理颜色继承。
+        var tab = new InstanceTab(pid, conversations, input);
 
         // 用户点会话 tab：记住选中项并重绘消息区。
         conversations.SelectionChanged += (_, _) =>
@@ -642,44 +845,54 @@ public sealed class DeskWindow
                     .Orientation(Orientation.Horizontal)
                     .Spacing(6)
                     .Children(
+                        // 主操作走 Fluent 的默认按钮，停止是破坏性动作，用次级底区分开。
                         new Button().Content("发送").OnClick(() => AppLog.Run("send", () => SendAsync(tab))),
-                        new Button().Content("停止").OnClick(() => AppLog.Run("cancel", () => CancelAsync(tab)))));
+                        new Button { Background = DeskTheme.SubtleFill }
+                            .Content("停止")
+                            .OnClick(() => AppLog.Run("cancel", () => CancelAsync(tab)))));
 
-        // 会话层用一层浅底色框起来：和第二层标签一起，把「同一个实例下的会话」圈成一组。
+        // 会话层不再画描边：消息本身已经是卡片了，外面再套一圈圆角边框会变成「框中框」，
+        // 交界处两层圆角叠在一起显得很脏。这里只留一层极淡的分隔线，靠间距分组。
         var conversationFrame = new Border
         {
-            Background = new SolidColorBrush(Color.FromArgb(10, 0, 0, 0)),
-            CornerRadius = new CornerRadius(6),
-            Padding = new Thickness(6, 4, 6, 6),
+            BorderBrush = DeskTheme.CardStroke,
+            BorderThickness = new Thickness(0, 1, 0, 0),
+            Padding = new Thickness(0, 6, 0, 0),
             Child = conversations,
         };
 
         var body = new DockPanel();
         body.LastChildFill = true;
 
-        statusLine.Margin = new Thickness(0, 0, 0, 6);
+        // 内容区必须有自己的底：TabControl 的底是标签条的蓝色，内容区透明的话蓝色会整片透上来。
+        body.Background = DeskTheme.WindowBackground;
+
+        // 输入框贴底、会话标签页吃掉剩余高度。
         inputBar.Margin = new Thickness(0, 6, 0, 0);
 
-        DockPanel.SetDock(statusLine, Dock.Top);
         DockPanel.SetDock(inputBar, Dock.Bottom);
 
-        // 标签页吃掉剩余高度，输入框贴底（LastChildFill 只对最后一个子元素生效，顺序不能换）。
-        body.Children(statusLine, inputBar, conversationFrame);
-
-        tab.Item = new TabItem { Header = headerLabel, Content = body, Classes = { "instance" } };
+        body.Children(inputBar, conversationFrame);
+        tab.Item = new TabItem { Header = tab.HeaderText, Content = body, Classes = { "instance" } };
         return tab;
     }
 
     private void UpdateTab(InstanceTab tab, InstanceSnapshot instance)
     {
         var waiting = instance.Conversations.Count(c => c.Waiting);
-        tab.HeaderLabel.Text(waiting > 0
-            ? $"{instance.Label}  ⚠{waiting}"
-            : instance.Label);
 
-        tab.StatusLine.Text(instance.Connected
-            ? $"● 已连接 · {Shorten(instance.Cwd, 40)} · {instance.Conversations.Count} 个对话"
-            : $"○ 未连接 · {instance.LastError}");
+        // tab 标题带上异常状态：原来这些信息在那行「● 已连接 · cwd · N 个对话」里，
+        // 那行被去掉后，连接失败必须还能在标题上看见，否则断线时界面一片正常。
+        var marks = new List<string>();
+
+        if (waiting > 0) marks.Add($"⚠{waiting}");
+        if (!instance.Connected) marks.Add("未连接");
+
+        tab.HeaderText = marks.Count == 0
+            ? instance.Label
+            : $"{instance.Label}  {string.Join(" ", marks)}";
+
+        tab.Item.Header = tab.HeaderText;
 
         // 选中会话失效时退回第一个。
         if (tab.Selected is null || instance.Conversations.All(c => c.Id != tab.Selected))
@@ -736,7 +949,14 @@ public sealed class DeskWindow
                 var badge = conversation.Waiting
                     ? $" ⚠{conversation.Pending.Count + conversation.OpenQuestions.Count}"
                     : "";
-                view.HeaderLabel.Text(Shorten(conversation.Title, 18) + badge);
+
+                // 异常收尾时在标题上标出来：用户扫一眼就知道这个会话需要处理（多半是点重试）。
+                if (conversation.Failed) badge += " 出错";
+
+                view.HeaderText = Shorten(conversation.Title, 18) + badge;
+                view.Item.Header = view.HeaderText;
+
+                UpdateErrorBanner(view, conversation);
 
                 RebuildMessages(tab, view, conversation);
             }
@@ -767,14 +987,81 @@ public sealed class DeskWindow
         {
             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+
+            // 内容区必须有自己的不透明底：会话 TabControl 的底是 teal 色带，
+            // 这里透明的话整片 teal 会透上来（实例层已经踩过一次同样的坑）。
+            Background = DeskTheme.WindowBackground,
             Content = messageList,
         };
 
-        var header = new Label().Text("会话").Bold();
+        // 顶部错误条：挂在滚动区外面，不干扰消息区的增量渲染（那是按行号对齐的）。
+        // IDE 因上下文超限等原因停在「重试」时，这里会一直显示原因，直到状态恢复。
+        var banner = new Border
+        {
+            IsVisible = false,
+            Background = new SolidColorBrush(Color.Parse("#FDE7E9")),
+            BorderBrush = new SolidColorBrush(Color.Parse("#E8A0A6")),
+            BorderThickness = new Thickness(0, 0, 0, 1),
+            Padding = new Thickness(10, 6),
+            Child = new Label().Text("").Wrap(),
+        };
 
-        var item = new TabItem { Header = header, Content = scroll, Classes = { "conversation" } };
+        var body = new DockPanel();
+        body.LastChildFill = true;
+        DockPanel.SetDock(banner, Dock.Top);
+        body.Children(banner, scroll);
 
-        return new ConversationView(conversationId, item, header, messageList, scroll);
+        var item = new TabItem { Header = "会话", Content = body, Classes = { "conversation" } };
+
+        return new ConversationView(conversationId, item, messageList, scroll, banner);
+    }
+
+    /// <summary>
+    /// 刷新会话顶部的错误条。IDE 因上下文超限、请求失败或被打断而停在「重试」时，
+    /// 这里必须把原因写清楚 —— 否则界面看起来只是「对话突然不动了」。
+    /// </summary>
+    private static void UpdateErrorBanner(ConversationView view, ConversationSnapshot conversation)
+    {
+        if (!conversation.Failed)
+        {
+            view.ErrorBanner.IsVisible = false;
+            return;
+        }
+
+        var reason = conversation.Error;
+
+        if (string.IsNullOrWhiteSpace(reason))
+        {
+            reason = string.Equals(conversation.Activity, "interrupted", StringComparison.OrdinalIgnoreCase)
+                ? "这一轮被中断了"
+                : "这一轮出错结束了";
+        }
+
+        // 上下文超限时给出可操作的建议：继续追问只会更糟，得先压缩/新建会话。
+        var hint = LooksLikeContextOverflow(reason)
+            ? "上下文可能已满：先在 IDE 里压缩上下文或新开会话，再重试。"
+            : "可在 IDE 里点「重试」重新执行这一轮。";
+
+        if (view.ErrorBanner.Child is Label label)
+        {
+            label.Text($"⚠ {reason}（{hint}）");
+        }
+
+        view.ErrorBanner.IsVisible = true;
+    }
+
+    /// <summary>按错误文案猜是不是上下文超限 —— 不同后端措辞不一样，只做粗判。</summary>
+    private static bool LooksLikeContextOverflow(string reason)
+    {
+        var text = reason.ToLowerInvariant();
+
+        return text.Contains("context")
+            || text.Contains("token")
+            || text.Contains("too long")
+            || text.Contains("capacity")
+            || text.Contains("上下文")
+            || text.Contains("超出")
+            || text.Contains("过长");
     }
 
     private void RebuildMessages(InstanceTab tab, ConversationView view, ConversationSnapshot conversation)
@@ -890,7 +1177,9 @@ public sealed class DeskWindow
             row.Add(PartView(part));
         }
 
-        return row;
+        // Fluent 2 的卡片式消息：用户一档（淡强调底），其余一档（卡片底）。
+        // 外面再包卡片，长会话里每条消息的边界一眼能看出来，不用靠分隔线硬切。
+        return new Card(row, message.Role == "user" ? DeskTheme.SubtleFill : null);
     }
 
     /// <summary>
@@ -923,6 +1212,20 @@ public sealed class DeskWindow
 
         // 工具调用压成一行，前面加个记号，和正文区分开。
         MessagePart.KindTool => new Label().Text("· " + Shorten(part.Text, 120)).Wrap(),
+
+        // 报错：红字 + 浅红底，在消息流里一眼能挑出来，不会和正常回复混在一起。
+        MessagePart.KindError => new Border
+        {
+            Background = new SolidColorBrush(Color.Parse("#FDE7E9")),
+            BorderBrush = new SolidColorBrush(Color.Parse("#E8A0A6")),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(6),
+            Padding = new Thickness(8, 6),
+            Child = new Label()
+                .Text("⚠ " + Shorten(part.Text, 800))
+                .Wrap()
+                .FontSize(DeskTheme.FontSizeSmall),
+        },
 
         // 正文按 Markdown 渲染：回复里标题、列表、代码块、表格很常见，纯文本会把这些记号原样堆出来。
         // 4000 字符上限只是防超长输出把一次布局拖死，正常回复远到不了。
@@ -1372,12 +1675,12 @@ public sealed class DeskWindow
             if (_host.IsRunning)
             {
                 await _host.DisposeAsync();
-                _hostButton.Content("启动 Octopus");
+                _hostButton.Content("启动");
             }
             else
             {
                 await _host.StartAsync();
-                _hostButton.Content("停止 Octopus");
+                _hostButton.Content("停止");
             }
         }
         catch (Exception error)
@@ -1396,7 +1699,7 @@ public sealed class DeskWindow
     {
         _host.AutoAllow = true;
         await _host.StartAsync();
-        _hostButton.Content("停止 Octopus");
+        _hostButton.Content("停止");
         _renderedRevision = -1;
         Refresh();
     }
@@ -1499,7 +1802,7 @@ public sealed class DeskWindow
         var lines = new List<string>
         {
             $"convTabs={tab.Conversations.Items.Count}",
-            $"tabHeaders=[{string.Join(" | ", tab.Order.Select(id => tab.Views[id].HeaderLabel.Text))}]",
+            $"tabHeaders=[{string.Join(" | ", tab.Order.Select(id => tab.Views[id].HeaderText))}]",
             $"selectedIndex={tab.Conversations.SelectedIndex}",
             $"selectedId={tab.Selected}"
         };
@@ -1555,6 +1858,44 @@ public sealed class DeskWindow
         SafeRefresh();
     }
 
+    /// <summary>自检用：给某个会话塞一个「上下文超限、等重试」的状态，验证错误条显示出来。</summary>
+    public void InjectFakeErrorForCheck(int pid, string conversationId, string? error)
+    {
+        if (!_tabByPid.TryGetValue(pid, out _)) return;
+
+        var instance = new IdeInstance(pid, "pipe://check", "check", @"f:\github\aitools\check", DateTimeOffset.Now, true);
+
+        _model.ApplyState(instance, conversationId, error is null ? "idle" : "error", false, [], [], error);
+
+        _renderedRevision = -1;
+        SafeRefresh();
+    }
+
+    /// <summary>自检用：读回某个会话页的错误条状态。</summary>
+    public string DescribeErrorBannerForCheck(int pid)
+    {
+        if (!_tabByPid.TryGetValue(pid, out var tab)) return "(没有这个实例页)";
+        if (tab.Selected is null || !tab.Views.TryGetValue(tab.Selected, out var view)) return "(没有选中会话)";
+
+        var text = view.ErrorBanner.Child is Label label ? label.Text : "";
+
+        return $"visible={view.ErrorBanner.IsVisible} header=\"{view.Item.Header}\" banner=\"{text}\"";
+    }
+
+    /// <summary>
+    /// 自检用：从模型里删掉一个会话，验证会话标签页也跟着消失。
+    /// 这是「IDE 里关掉会话 → 界面同步」的可见那一半；判断哪该删由 <see cref="ConversationSync"/> 负责。
+    /// </summary>
+    public void RemoveFakeConversationForCheck(string conversationId)
+    {
+        var instance = new IdeInstance(999999, "pipe://check", "check", @"f:\github\aitools\check", DateTimeOffset.Now, true);
+
+        _model.RemoveConversation(instance, conversationId);
+
+        _renderedRevision = -1;
+        SafeRefresh();
+    }
+
     /// <summary>自检用：界面是否真的按数据渲染出了标签页与消息。</summary>
     public string Describe()
     {
@@ -1573,7 +1914,7 @@ public sealed class DeskWindow
             var conversation = instance?.Conversations.FirstOrDefault(c => c.Id == tab.Selected);
             var view = tab.Selected is not null && tab.Views.TryGetValue(tab.Selected, out var found) ? found : null;
 
-            lines.Add($"tab[{pid}] header=\"{tab.HeaderLabel.Text}\" convTabs={tab.Conversations.Items.Count} " +
+            lines.Add($"tab[{pid}] header=\"{tab.HeaderText}\" convTabs={tab.Conversations.Items.Count} " +
                       $"messages={view?.MessageList.Children.Count ?? 0} " +
                       $"modelMessages={conversation?.Messages.Count ?? 0} " +
                       $"selected={(conversation is null ? "(none)" : conversation.Title)} " +
@@ -1614,6 +1955,67 @@ public sealed class DeskWindow
         return string.Join(Environment.NewLine, lines);
     }
 
+    /// <summary>自检用：主题令牌是否真的取到了 Fluent 2 资源（而不是兜底色）。</summary>
+    public string DescribeTheme()
+    {
+        var lines = new List<string>();
+
+        foreach (var key in new[]
+                 {
+                     "TextFillColorSecondaryBrush", "CardBackgroundFillColorDefaultBrush",
+                     "CardStrokeColorDefaultBrush", "AccentFillColorDefaultBrush",
+                     "SubtleFillColorSecondaryBrush", "LayerFillColorDefaultBrush"
+                 })
+        {
+            var found = false;
+            object? value = null;
+
+            if (Application.Current is { } app)
+            {
+                found = app.TryFindResource(key, out value);
+            }
+
+            lines.Add($"{key} found={found} value={(value as IBrush)?.ToString() ?? "(null)"}");
+        }
+
+        lines.Add($"accent={DeskTheme.Accent}  card={DeskTheme.CardBackground}  stroke={DeskTheme.CardStroke}");
+        lines.Add($"muted={DeskTheme.TextSecondary}  window={DeskTheme.WindowBackground}");
+        lines.Add($"window.background={(_owner?.Background as IBrush)?.ToString() ?? "(null)"}");
+        lines.Add($"window.size={(int)(_owner?.Width ?? 0)}x{(int)(_owner?.Height ?? 0)}");
+
+        return string.Join(Environment.NewLine, lines);
+    }
+
+    /// <summary>
+    /// 自检用：把当前窗口离屏渲染成 PNG，用来肉眼核对 Fluent 2 的实际观感。
+    /// 走 Avalonia 自己的 RenderTargetBitmap，不依赖外部截图工具。
+    /// </summary>
+    public string SaveScreenshot(string path)
+    {
+        if (_owner is not { } window) return "没有窗口";
+
+        var width = (int)Math.Round(window.Bounds.Width);
+        var height = (int)Math.Round(window.Bounds.Height);
+
+        if (width <= 0 || height <= 0) return $"窗口尺寸无效 {width}x{height}";
+
+        try
+        {
+            using var bitmap = new Avalonia.Media.Imaging.RenderTargetBitmap(
+                new Avalonia.PixelSize(width, height),
+                new Avalonia.Vector(96, 96));
+
+            bitmap.Render(window);
+            bitmap.Save(path, new Avalonia.Media.Imaging.PngBitmapEncoderOptions());
+
+            return $"ok {width}x{height} -> {path}";
+        }
+        catch (Exception error)
+        {
+            return "失败：" + error.Message;
+        }
+    }
+
     /// <summary>把标签页里的文字按出现顺序捞出来，一行一条，供自检核对。</summary>
     private static void CollectRows(Control element, List<string> rows)
     {
@@ -1626,6 +2028,13 @@ public sealed class DeskWindow
         if (element is Panel panel)
         {
             foreach (var child in panel.Children) CollectRows(child, rows);
+            return;
+        }
+
+        // 消息现在包在 Card(Border) 里，必须继续往里走，否则读回的文字是空的。
+        if (element is Decorator decorator && decorator.Child is { } inner)
+        {
+            CollectRows(inner, rows);
         }
     }
 
@@ -1641,7 +2050,11 @@ public sealed class DeskWindow
         if (element is Panel panel)
         {
             foreach (var child in panel.Children) count += CountButtons(child);
+            return count;
         }
+
+        // 提问卡片也可能被包在 Card 里。
+        if (element is Decorator decorator && decorator.Child is { } inner) count += CountButtons(inner);
 
         return count;
     }
@@ -1673,19 +2086,19 @@ public sealed class DeskWindow
     /// <summary>一个实例的标签页控件与状态；控件复用，避免刷新时丢输入与选中。</summary>
     private sealed class InstanceTab
     {
-        public InstanceTab(int pid, Label headerLabel, Label statusLine, TabControl conversations, TextBox input)
+        public InstanceTab(int pid, TabControl conversations, TextBox input)
         {
             Pid = pid;
-            HeaderLabel = headerLabel;
-            StatusLine = statusLine;
             Conversations = conversations;
             Input = input;
         }
 
         public int Pid { get; }
-        public Label HeaderLabel { get; }
+
+        /// <summary>标签头文字。赋值后要同步到 <see cref="Item"/>.Header，模板显示的是那个。</summary>
+        public string HeaderText { get; set; } = "IDE";
+
         public TabItem Item { get; set; } = null!;
-        public Label StatusLine { get; }
 
         /// <summary>会话标签页（页内一层）。</summary>
         public TabControl Conversations { get; }
@@ -1706,20 +2119,26 @@ public sealed class DeskWindow
     /// <summary>一个会话页：标签头 + 自己的消息区（各自独立滚动）。</summary>
     private sealed class ConversationView
     {
-        public ConversationView(string id, TabItem item, Label headerLabel, StackPanel messageList, ScrollViewer scroll)
+        public ConversationView(string id, TabItem item, StackPanel messageList, ScrollViewer scroll, Border errorBanner)
         {
             Id = id;
             Item = item;
-            HeaderLabel = headerLabel;
             MessageList = messageList;
             Scroll = scroll;
+            ErrorBanner = errorBanner;
         }
 
         public string Id { get; }
         public TabItem Item { get; }
-        public Label HeaderLabel { get; }
+
+        /// <summary>标签头文字；赋值后要同步到 <see cref="Item"/>.Header。</summary>
+        public string HeaderText { get; set; } = "会话";
+
         public StackPanel MessageList { get; }
         public ScrollViewer Scroll { get; }
+
+        /// <summary>顶部的错误条（这一轮异常时显示原因与「去重试」提示）。</summary>
+        public Border ErrorBanner { get; }
 
         /// <summary>
         /// 已渲染的消息行，顺序与 <see cref="MessageList"/> 里的一致。

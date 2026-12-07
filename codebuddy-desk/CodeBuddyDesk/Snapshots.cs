@@ -65,7 +65,8 @@ public sealed record ConversationSnapshot(
     bool HasInflight,
     IReadOnlyList<MessageSnapshot> Messages,
     IReadOnlyList<ApprovalSnapshot> Pending,
-    IReadOnlyList<QuestionSnapshot>? Questions = null)
+    IReadOnlyList<QuestionSnapshot>? Questions = null,
+    string? Error = null)
 {
     /// <summary>有任一项在等人：审批或提问。用于 tab 提醒、手机端状态与自动继续的拦截。</summary>
     public bool Waiting => Pending.Count > 0 || OpenQuestions.Count > 0;
@@ -75,6 +76,15 @@ public sealed record ConversationSnapshot(
 
     /// <summary>同上，名字更直白，供界面判断用。</summary>
     public bool NeedsInput => Waiting;
+
+    /// <summary>
+    /// 这一轮以异常收尾（上下文超限、请求失败、被中断等）。
+    /// IDE 会停在「重试」上等用户点，而在 Desk 这边以前完全看不到 ——
+    /// <c>state.error</c> 没解析，报错消息又是空正文被当空消息跳过了。
+    /// </summary>
+    public bool Failed => !string.IsNullOrWhiteSpace(Error)
+        || string.Equals(Activity, "error", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(Activity, "interrupted", StringComparison.OrdinalIgnoreCase);
 }
 
 public sealed record InstanceSnapshot(
