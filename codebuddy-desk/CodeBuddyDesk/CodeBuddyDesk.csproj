@@ -5,7 +5,7 @@
 
     目标框架用 net11.0，这样能同时：
       - 引用 Octopus.Remote / Octopus.Remote.Host（它们自己就是 net11.0）
-      - 引用 Aprillz.MewUI（net10.0 资产，向 net11.0 兼容）
+      - 引用 Avalonia（net10.0 资产，向 net11.0 兼容）
   -->
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
@@ -28,13 +28,21 @@
   </ItemGroup>
 
   <!--
-    只引用 Direct2D 后端，而不是 Aprillz.MewUI 元包。
-    元包会把全部平台宿主（Win32 / X11 / macOS）和全部渲染后端（Direct2D / GDI / MewVG）都拉进来；
-    Direct2D 的依赖链是 Backend.Direct2D → Platform.Win32 → Core，正好是我们要的最小集合。
-    （Program.cs 里相应改用 Direct2DBackend.Register()。）
+    界面用 Sevencat.Avalonia.Win64Aio：这是把 Avalonia.Win32 / Avalonia.Skia / 原生依赖
+    合并成一个 win-x64 运行时的包，本身**不含** Avalonia 托管程序集，所以还要单独引用 Avalonia。
+    两者版本要一致（12.2.x），否则运行时会因为托管/原生不匹配起不来。
   -->
   <ItemGroup>
-    <PackageReference Include="Aprillz.MewUI.Backend.Direct2D" Version="0.22.1" />
+    <PackageReference Include="Avalonia" Version="12.2.0" />
+    <PackageReference Include="Sevencat.Avalonia.Win64Aio" Version="12.2.0.1" />
+  </ItemGroup>
+
+  <!--
+    消息正文按 Markdown 渲染：MarkView.Avalonia 是基于 Markdig 的 Avalonia 原生控件实现。
+    版本号与 Avalonia 对齐，12.2.x 只要求 Avalonia >= 12.1.1，不会把托管层拉到和 Win64Aio 不一致的版本。
+  -->
+  <ItemGroup>
+    <PackageReference Include="MarkView.Avalonia" Version="12.2.0" />
   </ItemGroup>
 
   <!-- Octopus 的 host 侧：配对、安全通道、帧、方法分派都用它自己的实现。 -->

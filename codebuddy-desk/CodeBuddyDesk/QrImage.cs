@@ -1,4 +1,7 @@
-using Aprillz.MewUI;
+using System.Runtime.InteropServices;
+using Avalonia;
+using Avalonia.Media.Imaging;
+using Avalonia.Platform;
 using Octopus.Remote.Security;
 
 namespace CodeBuddyDesk;
@@ -18,7 +21,7 @@ public static class QrImage
     /// 生成位图：按 <paramref name="targetPixels"/> 选一个整数放大倍数（不小于 3），
     /// 返回的 <c>Pixels</c> 是实际边长，显示时请把这个值同时设给 Width 与 Height。
     /// </summary>
-    public static (ImageSource Source, int Pixels) Create(string text, int targetPixels = 260)
+    public static (WriteableBitmap Source, int Pixels) Create(string text, int targetPixels = 260)
     {
         var matrix = QrCodeEncoder.Encode(text, QrErrorCorrectionLevel.Medium);
 
@@ -61,6 +64,21 @@ public static class QrImage
             }
         }
 
-        return (ImageSource.FromBgraPixels(width, width, pixels, hasAlpha: true), width);
+        var bitmap = new WriteableBitmap(
+            new PixelSize(width, width),
+            new Vector(96, 96),
+            PixelFormat.Bgra8888,
+            AlphaFormat.Unpremul);
+
+        using (var buffer = bitmap.Lock())
+        {
+            // 锁出来的行跨度不一定等于 width*4，按行拷贝最稳。
+            for (var y = 0; y < width; y++)
+            {
+                Marshal.Copy(pixels, y * width * 4, IntPtr.Add(buffer.Address, y * buffer.RowBytes), width * 4);
+            }
+        }
+
+        return (bitmap, width);
     }
 }

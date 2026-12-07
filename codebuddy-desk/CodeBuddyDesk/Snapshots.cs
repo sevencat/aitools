@@ -10,7 +10,53 @@ public sealed record OptionSnapshot(string Id, string Label, string? Kind);
 /// </summary>
 public sealed record ApprovalSnapshot(string RequestId, string Title, IReadOnlyList<OptionSnapshot> Options);
 
-public sealed record MessageSnapshot(string Id, string Role, string Text, bool Streaming, bool IsTool = false);
+public sealed record MessageSnapshot(
+    string Id,
+    string Role,
+    string Text,
+    bool Streaming,
+    bool IsTool = false,
+    IReadOnlyList<MessagePart>? Parts = null,
+    DateTimeOffset At = default)
+{
+    /// <summary>界面按片段渲染；没有分片（或旧数据）时退回整段文本。</summary>
+    public IReadOnlyList<MessagePart> Segments => Parts is { Count: > 0 } parts
+        ? parts
+        : string.IsNullOrWhiteSpace(Text) ? [] : [new MessagePart(MessagePart.KindText, Text)];
+}
+
+/// <summary>
+/// 一个问题里的单个选项。IDE 侧的 options 是**纯字符串数组**（`options.filter(a =&gt; typeof a == "string")`），
+/// 所以这里就用字符串本身当值，回给服务端时也原样回这个字符串。
+/// </summary>
+public sealed record QuestionOptionSnapshot(string Label)
+{
+    /// <summary>界面上的 A/B/C 记号。</summary>
+    public static string LetterFor(int index) => index < 26 ? ((char)('A' + index)).ToString() : (index + 1).ToString();
+}
+
+/// <summary>
+/// 一个待回答的问题（IDE 的提问卡片）。
+/// 协议形状：<c>{ id, question, options: string[], multiSelect? }</c>。
+/// <c>options</c> 为空表示要用户自己输入文字。
+/// </summary>
+public sealed record QuestionItemSnapshot(
+    string Id,
+    string Question,
+    IReadOnlyList<QuestionOptionSnapshot> Options,
+    bool MultiSelect)
+{
+    public bool IsFreeText => Options.Count == 0;
+}
+
+/// <summary>
+/// 一次「让用户选 A/B/C」的提问。与审批（<see cref="ApprovalSnapshot"/>）是两套机制：
+/// 审批回 <c>optionId</c>，提问回 <c>answers</c>。
+/// </summary>
+public sealed record QuestionSnapshot(
+    string RequestId,
+    string Title,
+    IReadOnlyList<QuestionItemSnapshot> Questions);
 
 public sealed record ConversationSnapshot(
     string Id,
@@ -18,9 +64,17 @@ public sealed record ConversationSnapshot(
     string Activity,
     bool HasInflight,
     IReadOnlyList<MessageSnapshot> Messages,
-    IReadOnlyList<ApprovalSnapshot> Pending)
+    IReadOnlyList<ApprovalSnapshot> Pending,
+    IReadOnlyList<QuestionSnapshot>? Questions = null)
 {
-    public bool Waiting => Pending.Count > 0;
+    /// <summary>有任一项在等人：审批或提问。用于 tab 提醒、手机端状态与自动继续的拦截。</summary>
+    public bool Waiting => Pending.Count > 0 || OpenQuestions.Count > 0;
+
+    /// <summary>待回答的提问（A/B/C 选择、自由输入）。</summary>
+    public IReadOnlyList<QuestionSnapshot> OpenQuestions => Questions ?? [];
+
+    /// <summary>同上，名字更直白，供界面判断用。</summary>
+    public bool NeedsInput => Waiting;
 }
 
 public sealed record InstanceSnapshot(

@@ -50,6 +50,19 @@ public sealed class DeskSettings
     /// <summary>启动时自动开主机并连中继（缺省开）。</summary>
     public bool AutoStart { get; private set; } = true;
 
+    /// <summary>
+    /// 空闲时自动继续：agent 空闲而 <c>bd ready</c> 还有任务时，自动发一句「继续」。
+    /// 缺省**关**——自动给编码 agent 下指令会烧 token、也可能改错东西，必须由人显式打开。
+    /// </summary>
+    public bool AutoContinue { get; private set; }
+
+    /// <summary>切换「空闲时自动继续」。</summary>
+    public void SetAutoContinue(bool enabled)
+    {
+        AutoContinue = enabled;
+        Save();
+    }
+
     /// <summary>切换「启动时自动开主机 + 连中继」。</summary>
     public void SetAutoStart(bool enabled)
     {
@@ -124,6 +137,12 @@ public sealed class DeskSettings
                 AutoStart = autoStart.ValueKind != JsonValueKind.False;
             }
 
+            if (root.TryGetProperty("autoContinue", out var autoContinue))
+            {
+                // 缺省 false：没有这个键就当没开过，绝不默认自动催 agent。
+                AutoContinue = autoContinue.ValueKind == JsonValueKind.True;
+            }
+
             string result;
 
             if (root.TryGetProperty("displayName", out var node) &&
@@ -163,7 +182,8 @@ public sealed class DeskSettings
                 displayName = DisplayName,
                 relayUrl = RelayUrl,
                 relayAccessKey = RelayAccessKey,
-                autoStart = AutoStart
+                autoStart = AutoStart,
+                autoContinue = AutoContinue
             };
 
             File.WriteAllText(_file, JsonSerializer.Serialize(payload, Json));

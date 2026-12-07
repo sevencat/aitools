@@ -1,4 +1,4 @@
-using System.IO.Pipes;
+﻿using System.IO.Pipes;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -176,10 +176,17 @@ public sealed class IdeConnection : IAsyncDisposable
         // 附带的历史消息先灌进模型。
         if (snapshot?["snapshot"]?["messages"] is JsonArray messages)
         {
+            // 历史条数记一行就够了：attach 只给几条时，界面上就只会看到几条。
+            AppLog.Info("attach", $"conv={conversationId} history={messages.Count}");
+
             foreach (var message in messages)
             {
                 ApplyMessage(conversationId, message);
             }
+        }
+        else
+        {
+            AppLog.Info("attach", $"conv={conversationId} 没有 snapshot.messages（连接可能被拒）");
         }
 
         if (snapshot?["snapshot"]?["state"] is JsonObject state)
@@ -189,6 +196,18 @@ public sealed class IdeConnection : IAsyncDisposable
     }
 
     // ------------------------------------------------------------------ 发命令
+
+    /// <summary>
+    /// 出站报文用不转义的序列化：默认编码器会把中文和 &lt; 写成 \uXXXX，
+    /// 虽然协议上等价、IDE 也能正确解码，但日志和抓包里会变成一堆转义串，排查时看不出内容。
+    /// </summary>
+    private static readonly System.Text.Json.JsonSerializerOptions OutboundJson = new()
+    {
+        Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+    };
+
+    /// <summary>自检用：与出站报文完全相同的序列化选项。</summary>
+    internal static System.Text.Json.JsonSerializerOptions OutboundJsonForCheck => OutboundJson;
 
     public async Task PromptAsync(string conversationId, string text, CancellationToken cancellationToken = default)
     {
@@ -228,8 +247,7 @@ public sealed class IdeConnection : IAsyncDisposable
     }
 
     private async Task<JsonNode?> RequestAsync(string method, JsonObject parameters, TimeSpan timeout, CancellationToken cancellationToken)
-    {
-        var writer = _writer ?? throw new IOException("还没有连上 IDE");
+    {        var writer = _writer ?? throw new IOException("还没有连上 IDE");
         var id = Interlocked.Increment(ref _nextId);
         var completion = new TaskCompletionSource<JsonNode?>(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -245,7 +263,7 @@ public sealed class IdeConnection : IAsyncDisposable
 
         try
         {
-            await writer.WriteAsync(frame.ToJsonString() + "\n").ConfigureAwait(false);
+            await writer.WriteAsync(frame.ToJsonString(OutboundJson) + "\n").ConfigureAwait(false);
         }
         catch (Exception error)
         {
@@ -337,6 +355,8 @@ public sealed class IdeConnection : IAsyncDisposable
         // reset：订阅方要整体重放（IDE 判断 epoch 变了）。
         if (parameters["reset"]?.GetValue<bool>() == true)
         {
+            var replay = (parameters["ops"] as JsonArray)?.Count ?? 0;
+            AppLog.Info("reset", $"conv={conversationId} 清空后重放 ops={replay}");
             _model.ClearMessages(_instance, conversationId);
         }
 
@@ -370,123 +390,13 @@ public sealed class IdeConnection : IAsyncDisposable
         if (string.IsNullOrEmpty(id)) return;
 
         var role = message["messageType"]?.GetValue<string>() ?? "assistant";
-        var text = NormalizeContent(message["content"]);
+        var parts = MessageParts.Parse(message["content"]);
         var streaming = role == "assistant" && (message["pending"]?.GetValue<bool>() ?? false);
 
-        _model.UpsertMessage(_instance, conversationId, id, role, text, streaming);
+        // 正文用摊平文本保存（dump/自检用），界面按 parts 渲染。
+        _model.UpsertMessage(_instance, conversationId, id, role, MessageParts.Flatten(parts), streaming, parts);
     }
 
-    /// <summary>
-    /// content 有两种：字符串，或 [{type:"text"|"reasoning",text} | {type:"tool-call",tool:{name,args,status}}]。
-    /// 后者拼成便于阅读的文本，工具调用单独成行。
-    /// </summary>
-    private static string NormalizeContent(JsonNode? content)
-    {
-        if (content is JsonValue value)
-        {
-            return value.TryGetValue<string>(out var text) ? text : content.ToJsonString();
-        }
-
-        if (content is not JsonArray parts) return "";
-
-        var builder = new StringBuilder();
-
-        foreach (var part in parts)
-        {
-            if (part is not JsonObject block) continue;
-
-            switch (block["type"]?.GetValue<string>())
-            {
-                case "text":
-                case "reasoning":
-                    if (block["text"]?.GetValue<string>() is { Length: > 0 } body)
-                    {
-                        if (builder.Length > 0) builder.Append('\n');
-                        builder.Append(body);
-                    }
-                    break;
-
-                case "tool-call" when block["tool"] is JsonObject tool:
-                {
-                    var name = tool["name"]?.GetValue<string>() ?? tool["title"]?.GetValue<string>() ?? "tool";
-                    var status = tool["status"]?.GetValue<string>();
-
-                    if (builder.Length > 0) builder.Append('\n');
-                    builder.Append("[tool] ").Append(name);
-                    if (!string.IsNullOrEmpty(status)) builder.Append(" (").Append(status).Append(')');
-
-                    // 把参数摊成 key: value 的普通文本，不塞 JSON：
-                    // JSON 序列化会把 <、"、换行和中文都转义成 \u003C 之类，手机端看到的就是乱码一样的转义串。
-                    if (tool["args"] is JsonObject arguments && arguments.Count > 0)
-                    {
-                        builder.Append('\n').Append(DescribeArguments(arguments));
-                    }
-
-                    break;
-                }
-            }
-        }
-
-        return builder.ToString();
-    }
-
-    /// <summary>
-    /// 参数摊成 <c>  key: value</c> 的多行文本。字符串原样输出（不转义），多行值换到下一行缩进显示。
-    /// 单个值超过 <paramref name="maxChars"/> 就截断——工具参数里的文件内容可能很长。
-    /// </summary>
-    private static string DescribeArguments(JsonObject arguments, int maxChars = 700)
-    {
-        var builder = new StringBuilder();
-        var used = 0;
-
-        foreach (var (key, value) in arguments)
-        {
-            if (used >= maxChars)
-            {
-                builder.Append("\n  …（参数过多，已截断）");
-                break;
-            }
-
-            var text = value switch
-            {
-                null => "",
-                JsonValue scalar when scalar.TryGetValue<string>(out var plain) => plain,
-                _ => value.ToJsonString(RelaxedJson)
-            };
-
-            text = text.Replace("\r\n", "\n");
-            var multiLine = text.Contains('\n');
-
-            if (multiLine)
-            {
-                builder.Append("\n  ").Append(key).Append(':').Append('\n');
-                foreach (var line in text.Split('\n'))
-                {
-                    if (used >= maxChars)
-                    {
-                        builder.Append("\n    …");
-                        break;
-                    }
-
-                    builder.Append("    ").Append(line).Append('\n');
-                    used += line.Length + 1;
-                }
-            }
-            else
-            {
-                builder.Append("\n  ").Append(key).Append(": ").Append(text);
-                used += text.Length + key.Length + 3;
-            }
-        }
-
-        return builder.ToString();
-    }
-
-    /// <summary>非字符串值（嵌套对象/数组）转文本时用这个：不转义 &lt;、&gt;、&amp;、引号和中文。</summary>
-    private static readonly JsonSerializerOptions RelaxedJson = new()
-    {
-        Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
-    };
 
     private void ApplyState(string conversationId, JsonObject state)
     {
@@ -525,7 +435,107 @@ public sealed class IdeConnection : IAsyncDisposable
             }
         }
 
-        _model.ApplyState(_instance, conversationId, activity, inflight, pending);
+        _model.ApplyState(_instance, conversationId, activity, inflight, pending, ParseQuestions(state));
+    }
+
+    /// <summary>
+    /// 解析 IDE 的提问卡片。协议形状：
+    /// <c>pendingQuestion = { requestId, title?, questions: [{ id, question, options: string[], multiSelect? }] }</c>。
+    ///
+    /// 注意 <c>options</c> 是**纯字符串数组**（IDE 侧就是这么过滤的），不是 {id,label} 对象；
+    /// 回答时也原样回这些字符串。
+    /// </summary>
+    internal static List<QuestionSnapshot> ParseQuestions(JsonObject state)
+    {
+        var result = new List<QuestionSnapshot>();
+
+        if (state["pendingQuestion"] is not JsonObject card) return result;
+
+        var requestId = card["requestId"]?.GetValue<string>();
+        if (string.IsNullOrEmpty(requestId)) return result;
+
+        var items = new List<QuestionItemSnapshot>();
+
+        if (card["questions"] is JsonArray questions)
+        {
+            var index = 0;
+
+            foreach (var node in questions)
+            {
+                if (node is not JsonObject question) continue;
+
+                var text = question["question"]?.GetValue<string>();
+                if (string.IsNullOrWhiteSpace(text)) continue;
+
+                // id 缺失时按位置补一个，否则界面无法把答案对回去。
+                var id = question["id"]?.GetValue<string>();
+                if (string.IsNullOrEmpty(id)) id = $"q-{index}";
+
+                var options = new List<QuestionOptionSnapshot>();
+
+                if (question["options"] is JsonArray list)
+                {
+                    foreach (var option in list)
+                    {
+                        // 只收字符串：这是 IDE 侧同一套规则。
+                        if (option is not JsonValue value || !value.TryGetValue<string>(out var label)) continue;
+                        if (string.IsNullOrEmpty(label)) continue;
+
+                        options.Add(new QuestionOptionSnapshot(label));
+                    }
+                }
+
+                items.Add(new QuestionItemSnapshot(
+                    id,
+                    text.Trim(),
+                    options,
+                    question["multiSelect"]?.GetValue<bool>() ?? false));
+
+                index++;
+            }
+        }
+
+        if (items.Count > 0)
+        {
+            result.Add(new QuestionSnapshot(
+                requestId,
+                card["title"]?.GetValue<string>() ?? "需要选择",
+                items));
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    /// 回答提问。<paramref name="answers"/> 形如 <c>{ "问题id": "选项字符串" }</c>，
+    /// 多选时值是字符串数组；自由输入时值是用户敲的文字。
+    /// </summary>
+    public async Task AnswerAsync(
+        string conversationId,
+        string requestId,
+        IReadOnlyDictionary<string, object> answers,
+        CancellationToken cancellationToken = default)
+    {
+        await EnsureAttachedAsync(conversationId, cancellationToken).ConfigureAwait(false);
+
+        var payload = new JsonObject();
+
+        foreach (var (key, value) in answers)
+        {
+            payload[key] = value switch
+            {
+                string single => JsonValue.Create(single),
+                IEnumerable<string> many => new JsonArray([.. many.Select(item => (JsonNode?)JsonValue.Create(item))]),
+                _ => JsonValue.Create(value.ToString())
+            };
+        }
+
+        await RequestAsync("question/respond", new JsonObject
+        {
+            ["conversationId"] = conversationId,
+            ["requestId"] = requestId,
+            ["answers"] = payload
+        }, TimeSpan.FromSeconds(15), cancellationToken).ConfigureAwait(false);
     }
 
     private static bool TryLong(JsonValue value, out long result)

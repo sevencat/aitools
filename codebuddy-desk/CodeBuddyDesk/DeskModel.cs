@@ -92,33 +92,58 @@ public sealed class DeskModel
         }
     }
 
-    public void UpsertMessage(IdeInstance instance, string conversationId, string messageId, string role, string text, bool streaming)
+    public void UpsertMessage(IdeInstance instance, string conversationId, string messageId, string role, string text, bool streaming, IReadOnlyList<MessagePart>? parts = null)
     {
         lock (_gate)
         {
             var conversation = GetConversation(instance, conversationId);
+
+            // 没有分片时（自检灌入的纯文本）当成单个正文片段。
+            parts ??= string.IsNullOrWhiteSpace(text) ? [] : [new MessagePart(MessagePart.KindText, text)];
+
             if (conversation.Messages.TryGetValue(messageId, out var existing))
             {
-                if (existing.Text == text && existing.Streaming == streaming) return;
+                if (existing.Text == text && existing.Streaming == streaming && PartsEqual(existing.Parts, parts)) return;
                 existing.Text = text;
                 existing.Streaming = streaming;
                 existing.IsTool = role == "tool";
+                existing.Parts.Clear();
+                existing.Parts.AddRange(parts);
             }
             else
             {
-                conversation.Messages[messageId] = new MessageState(messageId)
+                var state = new MessageState(messageId)
                 {
                     Role = role,
                     Text = text,
                     Streaming = streaming,
-                    IsTool = role == "tool"
+                    IsTool = role == "tool",
+
+                    // 时间记首次出现：之后同一条消息的流式更新不再刷新它，
+                    // 否则「输出中」的助手消息会一直显示成当前时间。
+                    At = DateTimeOffset.Now
                 };
+
+                state.Parts.AddRange(parts);
+                conversation.Messages[messageId] = state;
                 conversation.Order.Add(messageId);
             }
 
             Trim(conversation);
             _revision++;
         }
+    }
+
+    private static bool PartsEqual(List<MessagePart> left, IReadOnlyList<MessagePart> right)
+    {
+        if (left.Count != right.Count) return false;
+
+        for (var i = 0; i < left.Count; i++)
+        {
+            if (left[i] != right[i]) return false;
+        }
+
+        return true;
     }
 
     /// <summary>
@@ -165,16 +190,30 @@ public sealed class DeskModel
     /// 更新等待中的审批。未处理的请求永久保留，处理掉的就直接消失——
     /// 它们不参与 <see cref="MaxMessagesPerConversation"/> 的裁剪，永远不会被消息挤掉。
     /// </summary>
-    public void ApplyState(IdeInstance instance, string conversationId, string activity, bool hasInflight, IReadOnlyList<ApprovalSnapshot> pending)
+    public void ApplyState(
+        IdeInstance instance,
+        string conversationId,
+        string activity,
+        bool hasInflight,
+        IReadOnlyList<ApprovalSnapshot> pending,
+        IReadOnlyList<QuestionSnapshot>? questions = null)
     {
         lock (_gate)
         {
             var conversation = GetConversation(instance, conversationId);
 
+            pending ??= [];
+            questions ??= [];
+
             var samePending = conversation.Pending.Count == pending.Count
                 && conversation.Pending.Zip(pending).All(p => p.First.RequestId == p.Second.RequestId);
 
-            if (conversation.Activity == activity && conversation.HasInflight == hasInflight && samePending) return;
+            // 问题只要 requestId 相同就算没变：答案内容变了不必重绘（用户正在输入）。
+            var sameQuestions = conversation.Questions.Count == questions.Count
+                && conversation.Questions.Zip(questions).All(q => q.First.RequestId == q.Second.RequestId);
+
+            if (conversation.Activity == activity && conversation.HasInflight == hasInflight
+                && samePending && sameQuestions) return;
 
             conversation.Activity = activity;
             conversation.HasInflight = hasInflight;
@@ -183,6 +222,12 @@ public sealed class DeskModel
             {
                 conversation.Pending.Clear();
                 conversation.Pending.AddRange(pending);
+            }
+
+            if (!sameQuestions)
+            {
+                conversation.Questions.Clear();
+                conversation.Questions.AddRange(questions);
             }
 
             var state = Get(instance);
@@ -209,7 +254,9 @@ public sealed class DeskModel
                     foreach (var id in conversation.Order)
                     {
                         if (!conversation.Messages.TryGetValue(id, out var message)) continue;
-                        messages.Add(new MessageSnapshot(message.Id, message.Role, message.Text, message.Streaming, message.IsTool));
+                        messages.Add(new MessageSnapshot(
+                            message.Id, message.Role, message.Text, message.Streaming, message.IsTool,
+                            [.. message.Parts], message.At));
                     }
 
                     conversations.Add(new ConversationSnapshot(
@@ -218,7 +265,8 @@ public sealed class DeskModel
                         conversation.Activity,
                         conversation.HasInflight,
                         messages,
-                        [.. conversation.Pending]));
+                        [.. conversation.Pending],
+                        [.. conversation.Questions]));
                 }
 
                 instances.Add(new InstanceSnapshot(
@@ -285,6 +333,9 @@ public sealed class DeskModel
         public bool HasInflight { get; set; }
         public List<ApprovalSnapshot> Pending { get; } = [];
 
+        /// <summary>待回答的提问（A/B/C 这类选择）。与 Pending 一样不参与消息裁剪。</summary>
+        public List<QuestionSnapshot> Questions { get; } = [];
+
         public Dictionary<string, MessageState> Messages { get; } = new(StringComparer.Ordinal);
         public List<string> Order { get; } = [];
     }
@@ -298,5 +349,10 @@ public sealed class DeskModel
         public string Text { get; set; } = "";
         public bool Streaming { get; set; }
         public bool IsTool { get; set; }
+
+        /// <summary>这条消息第一次出现的时间（本地时区），界面标题行右侧用它显示时刻。</summary>
+        public DateTimeOffset At { get; set; }
+
+        public List<MessagePart> Parts { get; } = [];
     }
 }

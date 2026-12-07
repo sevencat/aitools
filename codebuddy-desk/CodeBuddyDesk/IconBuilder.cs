@@ -1,12 +1,14 @@
 using System.IO.Compression;
-using Aprillz.MewUI;
+using System.Runtime.InteropServices;
+using Avalonia;
+using Avalonia.Media.Imaging;
 
 namespace CodeBuddyDesk;
 
 /// <summary>
 /// 生成窗口/任务栏图标：CodeBuddy IDE 的官方标识，右下角叠一个「远程」徽标。
 ///
-/// 做法是把官方 <c>code.ico</c> 里最大的一帧读出来（<see cref="ImageSource.CopyPixels"/>），
+/// 做法是把官方 <c>code.ico</c> 里最大的一帧读出来（自己解析 ICO，PNG 帧交给 Avalonia 解码），
 /// 放大成 512 见方的母版，再画徽标，最后按 ICO 需要的各档尺寸做面积重采样并编码。
 /// 不引第三方图像库，也不用 System.Drawing —— 只靠 BCL 的 ZLibStream 自己写 PNG/ICO。
 /// </summary>
@@ -43,37 +45,11 @@ public static class IconBuilder
     /// <summary>读出源图标的最大一帧，放大到 <see cref="Master"/> 见方（BGRA）。</summary>
     private static byte[] LoadMaster(string sourceIco)
     {
-        var icon = IconSource.FromFile(sourceIco);
+        var (side, pixels) = LargestFrame(File.ReadAllBytes(sourceIco));
 
-        ImageSource? frame = null;
+        if (pixels.Length == 0) throw new InvalidOperationException($"读不出 {sourceIco} 里的任何帧。");
 
-        foreach (var candidate in new[] { 256, 128, 64, 48, 32, 16 })
-        {
-            frame = icon.Pick(candidate);
-            if (frame is { PixelWidth: > 0 }) break;
-        }
-
-        if (frame is null) throw new InvalidOperationException($"读不出 {sourceIco} 里的任何帧。");
-
-        var width = frame.PixelWidth;
-        var height = frame.PixelHeight;
-
-        var pixels = new byte[width * height * 4];
-        frame.CopyPixels(pixels, width * 4);
-
-        // 源图是方图；不是的话按中线取正方形。
-        var side = Math.Min(width, height);
-        var left = (width - side) / 2;
-        var top = (height - side) / 2;
-
-        var source = new byte[side * side * 4];
-
-        for (var y = 0; y < side; y++)
-        {
-            Buffer.BlockCopy(pixels, ((top + y) * width + left) * 4, source, y * side * 4, side * 4);
-        }
-
-        return Resample(source, side, Master);
+        return Resample(pixels, side, Master);
     }
 
     /// <summary>
@@ -165,14 +141,135 @@ public static class IconBuilder
     /// <summary>把 ICO 里的某一帧导出成 PNG，方便肉眼核对（自检用）。</summary>
     public static string ExportPng(string icoFile, int size, string outputPng)
     {
-        var icon = IconSource.FromFile(icoFile);
-        var frame = icon.Pick(size) ?? throw new InvalidOperationException($"no {size} frame");
+        var (side, pixels) = Frame(File.ReadAllBytes(icoFile), size);
 
-        var pixels = new byte[frame.PixelWidth * frame.PixelHeight * 4];
-        frame.CopyPixels(pixels, frame.PixelWidth * 4);
-
-        File.WriteAllBytes(outputPng, EncodePng(pixels, frame.PixelWidth));
+        File.WriteAllBytes(outputPng, EncodePng(pixels, side));
         return outputPng;
+    }
+
+    // ------------------------------------------------------------------ 读 ICO
+
+    /// <summary>取最接近 <paramref name="preferSize"/> 的一帧（没有就退到最大的），返回 BGRA。</summary>
+    private static (int Side, byte[] Bgra) Frame(byte[] ico, int preferSize)
+    {
+        if (ico.Length < 6 || ico[0] != 0 || ico[1] != 0 || ico[2] != 1 || ico[3] != 0)
+        {
+            throw new InvalidOperationException("不是 ICO 文件。");
+        }
+
+        var count = BitConverter.ToUInt16(ico, 4);
+        var best = -1;
+        var bestScore = int.MaxValue;
+        var bestSide = 0;
+
+        for (var i = 0; i < count; i++)
+        {
+            var entry = 6 + i * 16;
+
+            if (entry + 16 > ico.Length) break;
+
+            var side = ico[entry] == 0 ? 256 : ico[entry];
+            var score = Math.Abs(side - preferSize);
+
+            if (score >= bestScore) continue;
+
+            bestScore = score;
+            best = entry;
+            bestSide = side;
+        }
+
+        if (best < 0) throw new InvalidOperationException("ICO 里没有任何帧。");
+
+        var length = (int)BitConverter.ToUInt32(ico, best + 8);
+        var offset = (int)BitConverter.ToUInt32(ico, best + 12);
+
+        return (bestSide, DecodeFrame(ico.AsSpan(offset, length).ToArray(), bestSide));
+    }
+
+    /// <summary>最大的一帧：官方 code.ico 里最大帧是 256 的 PNG，正合适做母版。</summary>
+    private static (int Side, byte[] Bgra) LargestFrame(byte[] ico)
+    {
+        var side = 0;
+        var count = ico.Length >= 6 ? BitConverter.ToUInt16(ico, 4) : 0;
+
+        for (var i = 0; i < count; i++)
+        {
+            var entry = 6 + i * 16;
+            if (entry + 16 > ico.Length) break;
+
+            side = Math.Max(side, ico[entry] == 0 ? 256 : ico[entry]);
+        }
+
+        return Frame(ico, side == 0 ? 256 : side);
+    }
+
+    /// <summary>ICO 帧有两种存法：PNG 压缩（大图）和裸 DIB（小图），都转成自上而下的 BGRA。</summary>
+    private static byte[] DecodeFrame(byte[] data, int side)
+    {
+        // PNG 帧交给 Avalonia/Skia 解，省得自己写 inflate 之外的解析。
+        if (data.Length > 8 && data[0] == 0x89 && data[1] == 0x50 && data[2] == 0x4E && data[3] == 0x47)
+        {
+            return DecodePng(data);
+        }
+
+        var headerSize = (int)BitConverter.ToUInt32(data, 0);
+        var bitCount = BitConverter.ToUInt16(data, 14);
+
+        if (bitCount != 32)
+        {
+            throw new InvalidOperationException($"暂不支持 {bitCount}bpp 的 ICO 帧，请用 32bpp 源图。");
+        }
+
+        var width = (int)BitConverter.ToUInt32(data, 4);
+        var height = (int)BitConverter.ToUInt32(data, 8) / 2; // DIB 里的高是「图像 + 掩码」两倍
+
+        var result = new byte[width * height * 4];
+        var stride = width * 4;
+
+        for (var y = 0; y < height; y++)
+        {
+            var src = headerSize + (height - 1 - y) * stride; // DIB 自下而上
+            Buffer.BlockCopy(data, src, result, y * stride, stride);
+        }
+
+        return result;
+    }
+
+    /// <summary>用 Avalonia（Skia）解 PNG 帧，取 BGRA 像素。</summary>
+    private static byte[] DecodePng(byte[] png)
+    {
+        using var stream = new MemoryStream(png);
+        using var bitmap = new Bitmap(stream);
+
+        var width = bitmap.PixelSize.Width;
+        var height = bitmap.PixelSize.Height;
+        var pixels = new byte[width * height * 4];
+        var handle = GCHandle.Alloc(pixels, GCHandleType.Pinned);
+
+        try
+        {
+            bitmap.CopyPixels(new PixelRect(0, 0, width, height), handle.AddrOfPinnedObject(), pixels.Length, width * 4);
+        }
+        finally
+        {
+            handle.Free();
+        }
+
+        return pixels;
+    }
+
+    /// <summary>窗口图标用：把 ICO 里最大的一帧编码成 PNG 字节。</summary>
+    public static byte[]? BestFramePng(byte[] ico)
+    {
+        try
+        {
+            var (side, pixels) = LargestFrame(ico);
+            return EncodePng(pixels, side);
+        }
+        catch (Exception)
+        {
+            return null;
+        }
     }
 
     /// <summary>把 BGRA 像素按覆盖率叠一层不透明色（预乘运算，避免边缘发黑）。</summary>
@@ -327,7 +424,7 @@ public static class IconBuilder
     private static byte[] EncodeIco(List<(int Size, byte[] Bgra)> frames)
     {
         // 每帧都编成 DIB（BITMAPINFOHEADER + BGRA 倒序行 + AND 掩码）。
-        // 不用 PNG 压缩帧：Windows 的 Vista+ 认，但不少读 ICO 的库（含 MewUI）只认 DIB。
+        // 不用 PNG 压缩帧：Windows 的 Vista+ 认，但不少读 ICO 的库只认 DIB。
         var images = frames.Select(frame => (frame.Size, Data: EncodeDib(frame.Bgra, frame.Size))).ToList();
 
         using var ico = new MemoryStream();

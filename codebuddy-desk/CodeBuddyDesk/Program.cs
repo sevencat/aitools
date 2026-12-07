@@ -1,7 +1,32 @@
 using System.Text;
-using Aprillz.MewUI;
-using Aprillz.MewUI.Controls;
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Media;
+using Avalonia.Threading;
 using CodeBuddyDesk;
+
+// 加 --hold 时自检不自动退出：窗口和对话框留着，方便肉眼检查。
+// 不加则维持原行为（写完日志就退出），否则脚本化自检会一直挂着。
+var hold = args.Contains("--hold");
+
+// 自检一律用非模态弹窗：模态会把检查流程卡在 ShowDialog 里，日志写不完、程序也退不掉。
+// --hold 只是额外决定"检查完了要不要退出"。
+if (hold || args.Any(a => a.StartsWith("--", StringComparison.Ordinal) && a.EndsWith("check", StringComparison.Ordinal)))
+{
+    DeskWindow.NonModalDialogs = true;
+}
+
+// 自检收尾。--hold 下什么都不做，让用户自己关窗口——对话框也就不会自己消失。
+void FinishCheck()
+{
+    if (hold)
+    {
+        AppLog.Info("check", "--hold：保留窗口与对话框，关闭窗口后退出");
+        return;
+    }
+
+    Ui.Shutdown();
+}
 
 if (args.Contains("--autorelaycheck"))
 {
@@ -32,6 +57,258 @@ if (args.Contains("--autorelaycheck"))
         File.WriteAllText(Path.Combine(AppPaths.StateDirectory, "autorelaycheck.log"), "setup failed: " + error);
         return;
     }
+}
+
+if (args.Contains("--filtercheck"))
+{
+    // 自检：真实 ACP content 拆出来的片段是否干净——工具参数不该出现在任何一行里。
+    var log = Path.Combine(AppPaths.StateDirectory, "filtercheck.log");
+    var lines = new List<string>();
+
+    var sample = System.Text.Json.Nodes.JsonNode.Parse("""
+    [
+      {"type":"reasoning","text":"用户要求过滤噪音。让我先看渲染逻辑，这里有很长的一段思考……"},
+      {"type":"text","text":"先看当前渲染逻辑和消息类型。"},
+      {"type":"tool-call","tool":{"name":"Read","status":"executed","args":{"file_path":"F:\\github\\aitools\\Octopus-1.0.3026\\src\\Octopus.Remote\\Relay\\RelayClient.cs","limit":30,"offset":565}}},
+      {"type":"tool-call","tool":{"name":"Edit","status":"executed","args":{"file_path":"f:\\github\\aitools\\codebuddy-desk\\CodeBuddyDesk\\DeskWindow.cs","old_string":"a\nb","new_string":"a\nb\nc\nd"}}},
+      {"type":"tool-call","tool":{"name":"Grep","status":"executed","args":{"pattern":"member name=\"P:Aprillz","path":"E:\\program\\nuget\\cache\\aprillz.mewui.core\\0.22.1\\lib\\net10.0\\Aprillz.MewUI.xml"}}},
+      {"type":"tool-call","tool":{"name":"PowerShell","status":"executed","args":{"command":"cd f:\\github\\aitools\nGet-Process -Name X -ErrorAction SilentlyContinue","description":"停进程"}}},
+      {"type":"tool-call","tool":{"name":"SomeUnknownTool","args":{"blob":"<very long json {\\\"x\\\": 1}"}}}
+    ]
+    """);
+
+    var parts = MessageParts.Parse(sample);
+
+    foreach (var part in parts)
+    {
+        lines.Add($"[{part.Kind}] {part.Text}");
+    }
+
+    var all = string.Join("\n", parts.Select(p => p.Text));
+
+    lines.Add("");
+    lines.Add($"partCount={parts.Count}（应为 7：思考 + 正文 + 5 个工具）");
+    lines.Add($"thinkingCollapsed={parts.Count(p => p.Kind == MessagePart.KindThinking && p.Text == "深度思考") == 1}");
+    lines.Add($"noArgsDump={!all.Contains("file_path") && !all.Contains("old_string") && !all.Contains("new_string")}");
+    lines.Add($"noUnicodeEscape={!all.Contains("\\u00")}");
+    lines.Add($"noJsonBraces={!all.Contains("\"args\"") && !all.Contains("{\\\"")}");
+    lines.Add($"readLineHasRange={all.Contains("L565-594")}");
+    lines.Add($"editLineHasDiff={all.Contains("+4 -2")}");
+    lines.Add($"commandFirstLineOnly={!all.Contains("Get-Process")}");
+    lines.Add($"unknownToolNoArgs={all.Contains("SomeUnknownTool") && !all.Contains("blob")}");
+
+    File.WriteAllText(log, string.Join(Environment.NewLine, lines));
+    return;
+}
+
+if (args.Contains("--bdcheck"))
+{
+    // 自检：在不同工作目录下读 bd ready，确认「读不出来」时安静返回空、绝不抛异常。
+    var log = Path.Combine(AppPaths.StateDirectory, "bdcheck.log");
+    var lines = new List<string>();
+
+    var probes = new[]
+    {
+        @"F:\code\seq\server",      // 有 issue
+        @"F:\code\Bd.Ui",           // 空
+        @"F:\code\FHeroes2Sharp",   // dolt 服务不可达（stdout 仍是 []，退出码非 0）
+        @"F:\github\aitools",       // 没有 .beads
+        @"F:\nonexistent\dir"       // 目录不存在
+    };
+
+    foreach (var probe in probes)
+    {
+        BeadsReady.ClearCache();
+        var issues = BeadsReady.Query(probe, out var error);
+
+        lines.Add($"{probe} => count={issues.Count} error={(error is null ? "(none)" : error)}");
+
+        foreach (var issue in issues.Take(3)) lines.Add("    " + issue.Label);
+    }
+
+    lines.Add("");
+    lines.Add("neverThrew=true（走到这里就说明上面五个目录都没让程序崩）");
+
+    File.WriteAllText(log, string.Join(Environment.NewLine, lines));
+    return;
+}
+
+if (args.Contains("--autocontinuecheck"))
+{
+    // 自检：决策器的空闲门槛、冷却、配额、同批任务重复保护。
+    var log = Path.Combine(AppPaths.StateDirectory, "autocontinuecheck.log");
+    var lines = new List<string>();
+    var t = DateTimeOffset.Now;
+
+    BeadsIssue[] issues = [new BeadsIssue("server-p9c", "AOT 裁剪目标", 1), new BeadsIssue("x-2", "第二项", 2)];
+
+    var engine = new AutoContinueEngine();
+    var conv = "c1";
+
+    // 先让引擎记住空闲起点（真实运行里 5 秒一跳，第一次 tick 就是起点）。
+    engine.Evaluate(1, conv, true, "assistant", issues, t);
+
+    lines.Add("1 working=" + engine.Evaluate(1, conv, false, "assistant", issues, t.AddSeconds(3)).Reason);
+    lines.Add("2 idleShort=" + engine.Evaluate(1, conv, true, "assistant", issues, t.AddSeconds(5)).Reason);
+
+    var prompt = engine.Evaluate(1, conv, true, "assistant", issues, t.AddSeconds(25));
+    lines.Add($"3 idleEnough=> shouldPrompt={prompt.ShouldPrompt}");
+    lines.Add("     prompt=" + prompt.Prompt);
+
+    engine.MarkDispatched(1, conv, issues, t.AddSeconds(25));
+
+    // 发完之后空闲计时重来：先过 20 秒门槛，此时冷却（45s）仍未结束。
+    engine.Evaluate(1, conv, true, "assistant", issues, t.AddSeconds(26));
+    lines.Add("4 cooldown=" + engine.Evaluate(1, conv, true, "assistant", issues, t.AddSeconds(46)).Reason);
+
+    // 模拟「催一次 → agent 干一下 → 又空闲」重复两轮：重复计数必须累加而不是被清零。
+    for (var i = 1; i <= 2; i++)
+    {
+        var work = t.AddSeconds(46 + i * 60);
+        engine.Evaluate(1, conv, false, "assistant", issues, work);
+        engine.Evaluate(1, conv, true, "assistant", issues, work.AddSeconds(1));
+
+        var again = engine.Evaluate(1, conv, true, "assistant", issues, work.AddSeconds(21));
+        lines.Add($"5.{i} repeatPrompt={again.ShouldPrompt} (repeatsAfter={i})");
+        engine.MarkDispatched(1, conv, issues, work.AddSeconds(21));
+    }
+
+    engine.Evaluate(1, conv, false, "assistant", issues, t.AddSeconds(300));
+    engine.Evaluate(1, conv, true, "assistant", issues, t.AddSeconds(301));
+    lines.Add("6 stoppedAfter3=" + engine.Evaluate(1, conv, true, "assistant", issues, t.AddSeconds(330)).Reason);
+
+    BeadsIssue[] changed = [new BeadsIssue("x-2", "第二项", 2)];
+    lines.Add($"7 newSignature=> shouldPrompt={engine.Evaluate(1, conv, true, "assistant", changed, t.AddSeconds(400)).ShouldPrompt}");
+
+    var userLast = new AutoContinueEngine();
+    userLast.Evaluate(2, "c2", true, "assistant", issues, t);
+    lines.Add("8 userLast=" + userLast.Evaluate(2, "c2", true, "user", issues, t.AddSeconds(60)).Reason);
+
+    var capped = new AutoContinueEngine
+    {
+        IdleBefore = TimeSpan.Zero,
+        MinGap = TimeSpan.Zero,
+        MaxPerHour = 2,
+        MaxRepeatsSameSignature = 99
+    };
+
+    for (var i = 0; i < 2; i++)
+    {
+        var run = capped.Evaluate(3, "c3", true, "assistant", issues, t.AddSeconds(i * 10));
+        capped.MarkDispatched(3, "c3", issues, t.AddSeconds(i * 10));
+        lines.Add($"9.{i} dispatch={run.ShouldPrompt}");
+    }
+
+    lines.Add("10 hourlyCap=" + capped.Evaluate(3, "c3", true, "assistant", issues, t.AddSeconds(60)).Reason);
+
+    var noReady = new AutoContinueEngine();
+    noReady.Evaluate(4, "c4", true, "assistant", [], t);
+    lines.Add("11 noReady=" + noReady.Evaluate(4, "c4", true, "assistant", [], t.AddSeconds(60)).Reason);
+
+    // 设置往返：开关必须能落盘并读回，否则重启就丢。
+    var temp = Path.Combine(Path.GetTempPath(), "cbd-autocont-" + Guid.NewGuid().ToString("N")[..8]);
+
+    try
+    {
+        var settings = new DeskSettings(temp);
+        lines.Add("12 defaultOff=" + (!settings.AutoContinue));
+
+        settings.SetAutoContinue(true);
+        lines.Add("13 persistedOn=" + new DeskSettings(temp).AutoContinue);
+
+        new DeskSettings(temp).SetAutoContinue(false);
+        lines.Add("14 persistedOff=" + (!new DeskSettings(temp).AutoContinue));
+    }
+    finally
+    {
+        try { if (Directory.Exists(temp)) Directory.Delete(temp, recursive: true); } catch (Exception) { }
+    }
+
+    File.WriteAllText(log, string.Join(Environment.NewLine, lines));
+    return;
+}
+
+if (args.Contains("--questioncheck"))
+{
+    // 自检：IDE 的提问卡片能否解析（options 是纯字符串数组），以及三种形态是否都认。
+    var log = Path.Combine(AppPaths.StateDirectory, "questioncheck.log");
+    var lines = new List<string>();
+
+    // 真实形状：IDE 侧 qns/Ons 生成的 pendingQuestion。
+    var state = System.Text.Json.Nodes.JsonNode.Parse("""
+    {
+      "activityState": "waiting",
+      "hasInflight": true,
+      "pendingQuestion": {
+        "requestId": "toolu_abc123",
+        "title": "需要确认实现方式",
+        "questions": [
+          { "id": "q1", "question": "用哪种方案？", "options": ["方案 A：直接改", "方案 B：加开关", "方案 C：先观察"] },
+          { "id": "q2", "question": "要一并更新文档吗？", "options": ["是", "否"], "multiSelect": true },
+          { "id": "q3", "question": "还有其他要求吗？", "options": [] }
+        ]
+      }
+    }
+    """)!.AsObject();
+
+    var parsed = IdeConnection.ParseQuestions(state);
+
+    lines.Add($"count={parsed.Count}（应为 1）");
+
+    foreach (var question in parsed)
+    {
+        lines.Add($"requestId={question.RequestId} title={question.Title} questions={question.Questions.Count}");
+
+        for (var i = 0; i < question.Questions.Count; i++)
+        {
+            var item = question.Questions[i];
+            var kind = item.IsFreeText ? "自由输入" : item.MultiSelect ? "多选" : "单选";
+
+            lines.Add($"  [{i}] id={item.Id} kind={kind} options={item.Options.Count}");
+            lines.Add($"      Q: {item.Question}");
+
+            for (var o = 0; o < item.Options.Count; o++)
+            {
+                lines.Add($"      {QuestionOptionSnapshot.LetterFor(o)}. {item.Options[o].Label}");
+            }
+        }
+    }
+
+    // 边界：没有 pendingQuestion、options 里混了非字符串、id 缺失。
+    lines.Add("");
+    lines.Add("emptyState=" + IdeConnection.ParseQuestions(new System.Text.Json.Nodes.JsonObject()).Count + "（应为 0）");
+
+    var dirty = System.Text.Json.Nodes.JsonNode.Parse("""
+    {"pendingQuestion":{"requestId":"r1","questions":[
+      {"question":"没有 id 的问题","options":["x", 123, null, "y"]}
+    ]}}
+    """)!.AsObject();
+
+    var dirtyParsed = IdeConnection.ParseQuestions(dirty);
+    var dirtyItem = dirtyParsed.FirstOrDefault()?.Questions.FirstOrDefault();
+
+    lines.Add($"dirtyQuestionId={dirtyItem?.Id}（缺失时应补成 q-0）");
+    lines.Add($"dirtyOptions=[{string.Join(",", dirtyItem?.Options.Select(o => o.Label) ?? [])}]（非字符串应被丢弃）");
+
+    // 单选/多选的答案形状（与 IDE 侧 iqr 的期望一致：字符串 或 字符串数组）。
+    // 用与出站报文相同的选项序列化，确认中文不会被写成 \uXXXX。
+    var single = new System.Text.Json.Nodes.JsonObject { ["q1"] = "方案 B：加开关" };
+
+    var multi = new System.Text.Json.Nodes.JsonObject
+    {
+        ["q2"] = new System.Text.Json.Nodes.JsonArray("是", "否")
+    };
+
+    var singleJson = single.ToJsonString(IdeConnection.OutboundJsonForCheck);
+    var multiJson = multi.ToJsonString(IdeConnection.OutboundJsonForCheck);
+
+    lines.Add($"singleAnswer={singleJson}");
+    lines.Add($"multiAnswer={multiJson}");
+    lines.Add($"singleIsPlainString={singleJson.Contains("\"方案 B：加开关\"")}");
+    lines.Add($"multiIsStringArray={multiJson.Contains("[\"是\",\"否\"]")}");
+
+    File.WriteAllText(log, string.Join(Environment.NewLine, lines));
+    return;
 }
 
 if (args.Contains("--logcheck"))
@@ -85,9 +362,7 @@ if (args.Contains("--logcheck"))
 if (args.Contains("--makeicon"))
 {
     // 生成窗口图标：官方 code.ico 最大帧 + 右下角「远程」徽标。
-    Win32Platform.Register();
-    Direct2DBackend.Register();
-
+    // 只用到 Avalonia（Skia）解码 PNG 帧，不需要起 UI。
     var source = args.SkipWhile(a => a != "--makeicon").Skip(1).FirstOrDefault()
                  ?? @"E:\program\codebuddy\resources\app\resources\win32\code.ico";
     var target = Path.Combine(AppPaths.StateDirectory, "app.ico");
@@ -234,9 +509,6 @@ if (args.Contains("--identitycheck"))
     return;
 }
 
-Win32Platform.Register();
-Direct2DBackend.Register();
-
 InstallExceptionHooks();
 
 // 决定这次是否允许崩溃自动重启（自检模式、熔断状态下会拒绝）。必须在建窗口之前。
@@ -245,34 +517,7 @@ if (!CrashGuard.OnStartup())
     AppLog.Info("restart", "已熔断：本次不启用自动重启");
 }
 
-// 整体字号略大：主题度量必须在应用启动前设好，之后所有控件默认都用这套值。
-// 默认是 12/11/14/18/22、控件基线高 28；这里统一 +2，并把基线高加到 32，
-// 否则按钮、输入框的行高会跟不上字号，字被裁掉。
-ThemeManager.DefaultMetrics = ThemeMetrics.Default with
-{
-    FontSize = 14,
-    FontSizeSmall = 12,
-    FontSizeMedium = 16,
-    FontSizeLarge = 20,
-    FontSizeExtraLarge = 24,
-    BaseControlHeight = 32
-};
-
-if (args.Contains("--fontcheck"))
-{
-    // 必须在设置之后再读，否则看到的还是出厂默认值。
-    var factory = ThemeMetrics.Default;
-    var metrics = ThemeManager.DefaultMetrics;
-    var lines = new[]
-    {
-        $"factory FontSize={factory.FontSize} Small={factory.FontSizeSmall} Medium={factory.FontSizeMedium} Large={factory.FontSizeLarge} ExtraLarge={factory.FontSizeExtraLarge} baseHeight={factory.BaseControlHeight}",
-        $"actual  FontSize={metrics.FontSize} Small={metrics.FontSizeSmall} Medium={metrics.FontSizeMedium} Large={metrics.FontSizeLarge} ExtraLarge={metrics.FontSizeExtraLarge} baseHeight={metrics.BaseControlHeight}",
-        $"font={metrics.FontFamily}"
-    };
-
-    File.WriteAllText(Path.Combine(AppPaths.StateDirectory, "fontcheck.log"), string.Join(Environment.NewLine, lines));
-    return;
-}
+// --fontcheck 挪到窗口建好之后（WireChecks 里）：Avalonia 的字体服务要等平台初始化完才可用。
 
 if (args.Contains("--restartcheck"))
 {
@@ -315,380 +560,441 @@ if (args.Contains("--restartcheck"))
     return;
 }
 
-var model = new DeskModel();
-var desk = new DeskWindow(model);
-var window = desk.Build();
-
-if (args.Contains("--healthyreset"))
+void WireChecks(DeskWindow desk, Window window, string[] args)
 {
-    // 自检：稳定运行一段时间后，崩溃计数应自动清零（配合 CBD_HEALTHY_SECONDS 缩短等待）。
-    var log = Path.Combine(AppPaths.StateDirectory, "healthyreset.log");
-    var state = Path.Combine(AppPaths.StateDirectory, "restart-state.json");
-    var lines = new List<string>();
-
-    window.Loaded += async () =>
+    if (args.Contains("--healthyreset"))
     {
-        try
-        {
-            lines.Add($"stateAtStart={File.Exists(state)}");
+        // 自检：稳定运行一段时间后，崩溃计数应自动清零（配合 CBD_HEALTHY_SECONDS 缩短等待）。
+        var log = Path.Combine(AppPaths.StateDirectory, "healthyreset.log");
+        var state = Path.Combine(AppPaths.StateDirectory, "restart-state.json");
+        var lines = new List<string>();
 
-            // 等到健康定时器触发（环境变量把它缩短了）。
-            for (var i = 0; i < 40 && File.Exists(state); i++) await Task.Delay(250);
-
-            lines.Add($"stateAfterHealthy={File.Exists(state)}（应保持存在，但计数为 0）");
-            lines.Add("content=" + (File.Exists(state) ? File.ReadAllText(state) : "(none)"));
-            lines.Add($"consecutiveCrashes={CrashGuard.ConsecutiveCrashes}（应为 0）");
-        }
-        catch (Exception error)
-        {
-            lines.Add("[error] " + error);
-        }
-
-        File.WriteAllText(log, string.Join(Environment.NewLine, lines));
-        Application.Shutdown();
-    };
-}
-
-if (args.Contains("--crashreal"))
-{
-    // 真实崩溃：抛一个没人接的异常让进程退出，用来验证「崩了会不会被自动拉起」。
-    // 重启出来的新进程带着同样的参数，会再崩一次——正好顺带验证熔断。
-    window.Loaded += async () =>
-    {
-        var log = Path.Combine(AppPaths.StateDirectory, "crashreal.log");
-
-        try
-        {
-            File.AppendAllText(log,
-                $"[{DateTimeOffset.Now:HH:mm:ss.fff}] pid={Environment.ProcessId} 即将崩溃{Environment.NewLine}");
-        }
-        catch (Exception)
-        {
-        }
-
-        await Task.Delay(800);
-
-        // 必须用普通线程：Task.Run 里的异常只会在 GC 时触发 UnobservedTaskException，不会终止进程。
-        new Thread(() => throw new InvalidOperationException("真实崩溃自检")) { IsBackground = false }.Start();
-    };
-}
-
-if (args.Contains("--autostartcheck"))
-{
-    // 自检：启动时是否自动开了主机、中继是否按「能不能无人工连上」正确决策。
-    window.Loaded += async () =>
-    {
-        var log = Path.Combine(AppPaths.StateDirectory, "autostartcheck.log");
-
-        try
-        {
-            // 等自动启动跑完（开机流程最多几秒）。
-            for (var i = 0; i < 40 && !desk.HostInfo.Contains("running=True"); i++) await Task.Delay(250);
-            for (var i = 0; i < 20 && desk.RelayInfo.Contains("status=连接中"); i++) await Task.Delay(250);
-
-            await Task.Delay(1000);
-
-            var canAuto = await desk.CanAutoRelayAsync();
-            var settings = File.ReadAllText(Path.Combine(AppPaths.StateDirectory, "settings.json"));
-
-            File.WriteAllText(log, string.Join(Environment.NewLine,
-                "autoStartEnabled=" + desk.AutoStartEnabled,
-                "settingsHasAutoStart=" + settings.Contains("autoStart"),
-                "host=" + desk.HostInfo,
-                "canAutoRelay=" + canAuto,
-                "relay=" + desk.RelayInfo,
-                "noSignInPrompt=" + !desk.RelayInfo.Contains("signin=https"),
-                "--- 界面 ---",
-                desk.Describe()));
-        }
-        catch (Exception error)
-        {
-            AppLog.Error("autostartcheck", error);
-            File.WriteAllText(log, "failed: " + error);
-        }
-
-        Application.Shutdown();
-    };
-}
-
-if (args.Contains("--autorelaycheck"))
-{
-    window.Loaded += async () =>
-    {
-        var log = Path.Combine(AppPaths.StateDirectory, "autorelaycheck.log");
-
-        try
-        {
-            for (var i = 0; i < 40 && !desk.HostInfo.Contains("running=True"); i++) await Task.Delay(250);
-
-            var canAuto = await desk.CanAutoRelayAsync();
-
-            await Task.Delay(6000);
-
-            var info = desk.RelayInfo;
-
-            File.WriteAllText(log, string.Join(Environment.NewLine,
-                "canAutoRelay=" + canAuto + "（给了访问密钥，应为 True）",
-                "relay=" + info,
-                "noDeviceCodeLogin=" + !info.Contains("signin=https") + "（自动模式不该出现验证地址）",
-                "skippedAsNotSignedIn=" + info.Contains("未登录") + "（有密钥时不该走这条）"));
-        }
-        catch (Exception error)
-        {
-            AppLog.Error("autorelaycheck", error);
-            File.WriteAllText(log, "failed: " + error);
-        }
-
-        Application.Shutdown();
-    };
-}
-
-if (args.Contains("--crashcheck"))
-{
-    // 自检：在 UI 线程抛异常，确认被钩子拦下、写进日志、程序不退出。
-    window.Loaded += async () =>
-    {
-        var log = Path.Combine(AppPaths.StateDirectory, "crashcheck.log");
-
-        try
-        {
-            desk.ShowQrDialogForCheck();
-            await Task.Delay(1500);
-
-            desk.ThrowOnUiThreadForCheck();
-            await Task.Delay(2500);
-
-            // 还能继续刷新就说明没死。
-            var alive = desk.Describe();
-            var text = File.ReadAllText(AppLog.FilePath);
-
-            File.WriteAllText(log, string.Join(Environment.NewLine,
-                "uiCaptured=" + text.Contains("UI 线程自检异常"),
-                "stillAlive=" + (!string.IsNullOrEmpty(alive) && alive.Contains("tabs=")),
-                "--- 摘要 ---",
-                alive));
-        }
-        catch (Exception error)
-        {
-            AppLog.Error("crashcheck", error);
-            File.WriteAllText(log, "crashcheck failed: " + error);
-        }
-
-        Application.Shutdown();
-    };
-}
-
-if (args.Contains("--dumpcheck"))
-{
-    // 自检：把所有消息文本 dump 出来，专门看工具参数有没有 \uXXXX 转义残留。
-    window.Loaded += async () =>
-    {
-        var log = Path.Combine(AppPaths.StateDirectory, "dumpcheck.log");
-
-        try
-        {
-            await Task.Delay(TimeSpan.FromSeconds(8));
-
-            var text = desk.DumpMessages(600);
-            File.WriteAllText(log, text);
-
-            var escapes = System.Text.RegularExpressions.Regex.Matches(text, @"\\u[0-9a-fA-F]{4}").Count;
-            File.AppendAllText(log, $"{Environment.NewLine}=== \\uXXXX 出现次数：{escapes} ===");
-        }
-        catch (Exception error)
-        {
-            AppLog.Error("dumpcheck", error);
-        }
-
-        Application.Shutdown();
-    };
-}
-
-if (args.Contains("--qrcheck"))
-{
-    // 自检：生成配对链接与二维码，用官方 PairingLink 解析器做往返校验，并把二维码画成 ASCII。
-    window.Loaded += async () =>
-    {
-        var log = Path.Combine(AppPaths.StateDirectory, "qrcheck.log");
-
-        void Write(string text)
-        {
-            try { File.AppendAllText(log, text + Environment.NewLine); } catch (Exception) { }
-        }
-
-        try
-        {
-            await desk.StartHostUnattendedAsync();
-            Write("[host] " + desk.HostInfo);
-            Write("[qr] " + desk.ShowQrForCheck());
-
-            var link = desk.PairingLink;
-
-            if (string.IsNullOrEmpty(link))
-            {
-                Write("[fail] 没有生成配对链接");
-            }
-            else
-            {
-                // 用 Octopus 自己的解析器读回来：能读通说明手机端也能认。
-                var parsed = Octopus.Remote.Security.PairingLink.TryParse(link);
-
-                Write($"[parse] ok={parsed is not null} id={parsed?.DeviceId} fpLen={parsed?.Fingerprint.Length} tokenLen={parsed?.Token.Length} name={parsed?.Name} addresses=[{string.Join(", ", parsed?.Addresses ?? [])}]");
-
-                var matrix = Octopus.Remote.Security.QrCodeEncoder.Encode(link, Octopus.Remote.Security.QrErrorCorrectionLevel.Medium);
-                Write($"[qr] version={matrix.Version} size={matrix.Size}");
-
-                // 上半部分画成 ASCII，便于确认定位角与内容分布（█ = 深色模块）。
-                var step = matrix.Size > 45 ? 1 : 1;
-
-                for (var y = 0; y < matrix.Size; y += step)
-                {
-                    var line = new System.Text.StringBuilder(matrix.Size);
-
-                    for (var x = 0; x < matrix.Size; x += step)
-                    {
-                        line.Append(matrix[x, y] ? "██" : "  ");
-                    }
-
-                    Write(line.ToString());
-                }
-                // 让窗口真的把二维码画出来几帧，确认 Image 与位图后端没问题。
-                await Task.Delay(TimeSpan.FromSeconds(2));
-
-                // 再打开一次弹窗，确认 ShowDialog 可用。
-                desk.ShowQrDialogForCheck();
-                await Task.Delay(TimeSpan.FromSeconds(3));
-
-                Write("[dialog] 弹窗已打开并保持 3 秒，无异常");
-            }
-        }
-        catch (Exception error)
-        {
-            Write("[error] " + error);
-        }
-
-        Application.Shutdown();
-    };
-}
-
-if (args.Contains("--relaycheck"))
-{
-    // 自检：启动 host 并连中继，把登录地址/验证码/最终状态写进 relaycheck.log。
-    window.Loaded += async () =>
-    {
-        var log = Path.Combine(AppPaths.StateDirectory, "relaycheck.log");
-
-        void Write(string text)
-        {
-            try { File.AppendAllText(log, text + Environment.NewLine); } catch (Exception) { }
-        }
-
-        try
-        {
-            Write("[start] " + DateTimeOffset.Now.ToString("HH:mm:ss"));
-
-            // 先只登录，把验证地址抓出来写盘，方便人工在浏览器里确认。
-            await desk.StartHostUnattendedAsync();
-            Write("[host] " + desk.HostInfo);
-
-            var relayTask = desk.StartRelayUnattendedAsync();
-
-            // 等待人在浏览器里确认登录（验证码有效期通常十几分钟；这里守 30 分钟）。
-            for (var i = 0; i < 1800; i++)
-            {
-                await Task.Delay(1000);
-
-                var info = desk.RelayInfo;
-
-                // 每 30 秒记一行，避免日志爆炸；上线立即记。
-                if (i % 30 == 0 || info.Contains("online=True", StringComparison.Ordinal))
-                {
-                    Write($"[{i + 1}s] {info}");
-                }
-
-                if (info.Contains("online=True", StringComparison.Ordinal)) break;
-                if (relayTask.IsCompleted) break;
-            }
-
-            Write("[end] " + desk.RelayInfo);
-        }
-        catch (Exception error)
-        {
-            Write("[error] " + error);
-        }
-
-        Application.Shutdown();
-    };
-}
-
-if (args.Contains("--hostcheck"))
-{
-    // 自检：自动启动 Octopus host，把端口、设备 id 与配对链接写下来，60 秒后退出（期间可用 ProxyProbe 连接）。
-    window.Loaded += async () =>
-    {
-        var log = Path.Combine(AppPaths.StateDirectory, "hostcheck.log");
-
-        try
-        {
-            await desk.StartHostUnattendedAsync();
-            File.WriteAllText(log, desk.HostInfo + Environment.NewLine + desk.ShowQrForCheck().Replace(Environment.NewLine, " "));
-        }
-        catch (Exception error)
-        {
-            AppLog.Error("hostcheck", error);
-        }
-
-        var timer = new DispatcherTimer().IntervalMs(60000).OnTick(() =>
+        window.Opened += async (_, _) =>
         {
             try
             {
-                File.AppendAllText(log, Environment.NewLine + "final: " + desk.Describe());
-            }
-            catch (Exception)
-            {
-                // 忽略。
-            }
+                lines.Add($"stateAtStart={File.Exists(state)}");
 
-            Application.Shutdown();
-        });
+                // 等到健康定时器触发（环境变量把它缩短了）。
+                for (var i = 0; i < 40 && File.Exists(state); i++) await Task.Delay(250);
 
-        timer.Start();
-    };
-}
-
-if (args.Contains("--uicheck"))
-{
-    // 自检：等界面把数据渲染出来，写一份报告再退出。
-    window.Loaded += () =>
-    {
-        var timer = new DispatcherTimer().IntervalMs(6000).OnTick(() =>
-        {
-            try
-            {
-                File.WriteAllText(Path.Combine(AppPaths.StateDirectory, "uicheck.log"), desk.Describe());
+                lines.Add($"stateAfterHealthy={File.Exists(state)}（应保持存在，但计数为 0）");
+                lines.Add("content=" + (File.Exists(state) ? File.ReadAllText(state) : "(none)"));
+                lines.Add($"consecutiveCrashes={CrashGuard.ConsecutiveCrashes}（应为 0）");
             }
             catch (Exception error)
             {
-                AppLog.Error("uicheck", error);
+                lines.Add("[error] " + error);
             }
 
-            Application.Shutdown();
-        });
+            File.WriteAllText(log, string.Join(Environment.NewLine, lines));
+            FinishCheck();
+        };
+    }
 
-        timer.Start();
-    };
+    if (args.Contains("--crashreal"))
+    {
+        // 真实崩溃：抛一个没人接的异常让进程退出，用来验证「崩了会不会被自动拉起」。
+        // 重启出来的新进程带着同样的参数，会再崩一次——正好顺带验证熔断。
+        window.Opened += async (_, _) =>
+        {
+            var log = Path.Combine(AppPaths.StateDirectory, "crashreal.log");
+
+            try
+            {
+                File.AppendAllText(log,
+                    $"[{DateTimeOffset.Now:HH:mm:ss.fff}] pid={Environment.ProcessId} 即将崩溃{Environment.NewLine}");
+            }
+            catch (Exception)
+            {
+            }
+
+            await Task.Delay(800);
+
+            // 必须用普通线程：Task.Run 里的异常只会在 GC 时触发 UnobservedTaskException，不会终止进程。
+            new Thread(() => throw new InvalidOperationException("真实崩溃自检")) { IsBackground = false }.Start();
+        };
+    }
+
+    if (args.Contains("--autostartcheck"))
+    {
+        // 自检：启动时是否自动开了主机、中继是否按「能不能无人工连上」正确决策。
+        window.Opened += async (_, _) =>
+        {
+            var log = Path.Combine(AppPaths.StateDirectory, "autostartcheck.log");
+
+            try
+            {
+                // 等自动启动跑完（开机流程最多几秒）。
+                for (var i = 0; i < 40 && !desk.HostInfo.Contains("running=True"); i++) await Task.Delay(250);
+                for (var i = 0; i < 20 && desk.RelayInfo.Contains("status=连接中"); i++) await Task.Delay(250);
+
+                await Task.Delay(1000);
+
+                var canAuto = await desk.CanAutoRelayAsync();
+                var settings = File.ReadAllText(Path.Combine(AppPaths.StateDirectory, "settings.json"));
+
+                File.WriteAllText(log, string.Join(Environment.NewLine,
+                    "autoStartEnabled=" + desk.AutoStartEnabled,
+                    "settingsHasAutoStart=" + settings.Contains("autoStart"),
+                    "host=" + desk.HostInfo,
+                    "canAutoRelay=" + canAuto,
+                    "relay=" + desk.RelayInfo,
+                    "noSignInPrompt=" + !desk.RelayInfo.Contains("signin=https"),
+                    "--- 界面 ---",
+                    desk.Describe()));
+            }
+            catch (Exception error)
+            {
+                AppLog.Error("autostartcheck", error);
+                File.WriteAllText(log, "failed: " + error);
+            }
+
+            FinishCheck();
+        };
+    }
+
+    if (args.Contains("--autorelaycheck"))
+    {
+        window.Opened += async (_, _) =>
+        {
+            var log = Path.Combine(AppPaths.StateDirectory, "autorelaycheck.log");
+
+            try
+            {
+                for (var i = 0; i < 40 && !desk.HostInfo.Contains("running=True"); i++) await Task.Delay(250);
+
+                var canAuto = await desk.CanAutoRelayAsync();
+
+                await Task.Delay(6000);
+
+                var info = desk.RelayInfo;
+
+                File.WriteAllText(log, string.Join(Environment.NewLine,
+                    "canAutoRelay=" + canAuto + "（给了访问密钥，应为 True）",
+                    "relay=" + info,
+                    "noDeviceCodeLogin=" + !info.Contains("signin=https") + "（自动模式不该出现验证地址）",
+                    "skippedAsNotSignedIn=" + info.Contains("未登录") + "（有密钥时不该走这条）"));
+            }
+            catch (Exception error)
+            {
+                AppLog.Error("autorelaycheck", error);
+                File.WriteAllText(log, "failed: " + error);
+            }
+
+            FinishCheck();
+        };
+    }
+
+    if (args.Contains("--crashcheck"))
+    {
+        // 自检：在 UI 线程抛异常，确认被钩子拦下、写进日志、程序不退出。
+        window.Opened += async (_, _) =>
+        {
+            var log = Path.Combine(AppPaths.StateDirectory, "crashcheck.log");
+
+            try
+            {
+                desk.ShowQrDialogForCheck();
+                await Task.Delay(1500);
+
+                desk.ThrowOnUiThreadForCheck();
+                await Task.Delay(2500);
+
+                // 还能继续刷新就说明没死。
+                var alive = desk.Describe();
+                var text = File.ReadAllText(AppLog.FilePath);
+
+                File.WriteAllText(log, string.Join(Environment.NewLine,
+                    "uiCaptured=" + text.Contains("UI 线程自检异常"),
+                    "stillAlive=" + (!string.IsNullOrEmpty(alive) && alive.Contains("tabs=")),
+                    "--- 摘要 ---",
+                    alive));
+            }
+            catch (Exception error)
+            {
+                AppLog.Error("crashcheck", error);
+                File.WriteAllText(log, "crashcheck failed: " + error);
+            }
+
+            FinishCheck();
+        };
+    }
+
+    if (args.Contains("--dumpcheck"))
+    {
+        // 自检：把所有消息文本 dump 出来，专门看工具参数有没有 \uXXXX 转义残留。
+        window.Opened += async (_, _) =>
+        {
+            var log = Path.Combine(AppPaths.StateDirectory, "dumpcheck.log");
+
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(8));
+
+                var text = desk.DumpMessages(600);
+                File.WriteAllText(log, text);
+
+                var escapes = System.Text.RegularExpressions.Regex.Matches(text, @"\\u[0-9a-fA-F]{4}").Count;
+                File.AppendAllText(log, $"{Environment.NewLine}=== \\uXXXX 出现次数：{escapes} ===");
+            }
+            catch (Exception error)
+            {
+                AppLog.Error("dumpcheck", error);
+            }
+
+            FinishCheck();
+        };
+    }
+
+    if (args.Contains("--qrcheck"))
+    {
+        // 自检：生成配对链接与二维码，用官方 PairingLink 解析器做往返校验，并把二维码画成 ASCII。
+        window.Opened += async (_, _) =>
+        {
+            var log = Path.Combine(AppPaths.StateDirectory, "qrcheck.log");
+
+            void Write(string text)
+            {
+                try { File.AppendAllText(log, text + Environment.NewLine); } catch (Exception) { }
+            }
+
+            try
+            {
+                await desk.StartHostUnattendedAsync();
+                Write("[host] " + desk.HostInfo);
+                Write("[qr] " + desk.ShowQrForCheck());
+
+                var link = desk.PairingLink;
+
+                if (string.IsNullOrEmpty(link))
+                {
+                    Write("[fail] 没有生成配对链接");
+                }
+                else
+                {
+                    // 用 Octopus 自己的解析器读回来：能读通说明手机端也能认。
+                    var parsed = Octopus.Remote.Security.PairingLink.TryParse(link);
+
+                    Write($"[parse] ok={parsed is not null} id={parsed?.DeviceId} fpLen={parsed?.Fingerprint.Length} tokenLen={parsed?.Token.Length} name={parsed?.Name} addresses=[{string.Join(", ", parsed?.Addresses ?? [])}]");
+
+                    var matrix = Octopus.Remote.Security.QrCodeEncoder.Encode(link, Octopus.Remote.Security.QrErrorCorrectionLevel.Medium);
+                    Write($"[qr] version={matrix.Version} size={matrix.Size}");
+
+                    // 上半部分画成 ASCII，便于确认定位角与内容分布（█ = 深色模块）。
+                    var step = matrix.Size > 45 ? 1 : 1;
+
+                    for (var y = 0; y < matrix.Size; y += step)
+                    {
+                        var line = new System.Text.StringBuilder(matrix.Size);
+
+                        for (var x = 0; x < matrix.Size; x += step)
+                        {
+                            line.Append(matrix[x, y] ? "██" : "  ");
+                        }
+
+                        Write(line.ToString());
+                    }
+                    // 让窗口真的把二维码画出来几帧，确认 Image 与位图后端没问题。
+                    await Task.Delay(TimeSpan.FromSeconds(2));
+
+                    // 再打开一次弹窗，确认 ShowDialog 可用。
+                    desk.ShowQrDialogForCheck();
+                    await Task.Delay(TimeSpan.FromSeconds(3));
+
+                    Write("[dialog] 弹窗已打开并保持 3 秒，无异常");
+                }
+            }
+            catch (Exception error)
+            {
+                Write("[error] " + error);
+            }
+
+            FinishCheck();
+        };
+    }
+
+    if (args.Contains("--relaycheck"))
+    {
+        // 自检：启动 host 并连中继，把登录地址/验证码/最终状态写进 relaycheck.log。
+        window.Opened += async (_, _) =>
+        {
+            var log = Path.Combine(AppPaths.StateDirectory, "relaycheck.log");
+
+            void Write(string text)
+            {
+                try { File.AppendAllText(log, text + Environment.NewLine); } catch (Exception) { }
+            }
+
+            try
+            {
+                Write("[start] " + DateTimeOffset.Now.ToString("HH:mm:ss"));
+
+                // 先只登录，把验证地址抓出来写盘，方便人工在浏览器里确认。
+                await desk.StartHostUnattendedAsync();
+                Write("[host] " + desk.HostInfo);
+
+                var relayTask = desk.StartRelayUnattendedAsync();
+
+                // 等待人在浏览器里确认登录（验证码有效期通常十几分钟；这里守 30 分钟）。
+                for (var i = 0; i < 1800; i++)
+                {
+                    await Task.Delay(1000);
+
+                    var info = desk.RelayInfo;
+
+                    // 每 30 秒记一行，避免日志爆炸；上线立即记。
+                    if (i % 30 == 0 || info.Contains("online=True", StringComparison.Ordinal))
+                    {
+                        Write($"[{i + 1}s] {info}");
+                    }
+
+                    if (info.Contains("online=True", StringComparison.Ordinal)) break;
+                    if (relayTask.IsCompleted) break;
+                }
+
+                Write("[end] " + desk.RelayInfo);
+            }
+            catch (Exception error)
+            {
+                Write("[error] " + error);
+            }
+
+            FinishCheck();
+        };
+    }
+
+    if (args.Contains("--hostcheck"))
+    {
+        // 自检：自动启动 Octopus host，把端口、设备 id 与配对链接写下来，60 秒后退出（期间可用 ProxyProbe 连接）。
+        window.Opened += async (_, _) =>
+        {
+            var log = Path.Combine(AppPaths.StateDirectory, "hostcheck.log");
+
+            try
+            {
+                await desk.StartHostUnattendedAsync();
+                File.WriteAllText(log, desk.HostInfo + Environment.NewLine + desk.ShowQrForCheck().Replace(Environment.NewLine, " "));
+            }
+            catch (Exception error)
+            {
+                AppLog.Error("hostcheck", error);
+            }
+
+            var timer = new DispatcherTimer().IntervalMs(60000).OnTick(() =>
+            {
+                try
+                {
+                    File.AppendAllText(log, Environment.NewLine + "final: " + desk.Describe());
+                }
+                catch (Exception)
+                {
+                    // 忽略。
+                }
+
+                FinishCheck();
+            });
+
+            timer.Start();
+        };
+    }
+
+    if (args.Contains("--uicheck"))
+    {
+        // 自检：等界面把数据渲染出来，写一份报告再退出。
+        window.Opened += (_, _) =>
+        {
+            var timer = new DispatcherTimer().IntervalMs(6000).OnTick(() =>
+            {
+                try
+                {
+                    File.WriteAllText(Path.Combine(AppPaths.StateDirectory, "uicheck.log"), desk.Describe());
+                }
+                catch (Exception error)
+                {
+                    AppLog.Error("uicheck", error);
+                }
+
+                FinishCheck();
+            });
+
+            timer.Start();
+        };
+    }
+
+    if (args.Contains("--fontcheck"))
+    {
+        // 自检：字号与基线高来自 DeskTheme，字体家族要等平台起来才问得到。
+        window.Opened += (_, _) =>
+        {
+            var font = FontManager.Current.DefaultFontFamily.Name;
+            var lines = new[]
+            {
+                $"theme FontSize={DeskTheme.FontSize} Small={DeskTheme.FontSizeSmall} baseHeight={DeskTheme.BaseControlHeight}",
+                $"font={font}"
+            };
+
+            File.WriteAllText(Path.Combine(AppPaths.StateDirectory, "fontcheck.log"), string.Join(Environment.NewLine, lines));
+            FinishCheck();
+        };
+    }
+
+    if (args.Contains("--tabcheck"))
+    {
+        // 自检：一个实例内多个会话应各占一个 tab，切换后消息区跟着换，段间有分隔线。
+        window.Opened += async (_, _) =>
+        {
+            var log = Path.Combine(AppPaths.StateDirectory, "tabcheck.log");
+
+            try
+            {
+                await Task.Delay(1500);
+
+                desk.InjectFakeConversationsForCheck();
+                await Task.Delay(1200);
+
+                var first = desk.DescribeTabForCheck(999999);
+
+                // 切到第二个会话，确认消息区确实换了内容。
+                desk.SelectConversationForCheck(999999, 1);
+                await Task.Delay(800);
+
+                var second = desk.DescribeTabForCheck(999999);
+
+                // 再塞一个 A/B/C 提问，确认界面把它画出来了。
+                desk.InjectFakeQuestionForCheck(999999, "check-b");
+                await Task.Delay(1200);
+
+                var withQuestion = desk.DescribeTabForCheck(999999);
+
+                File.WriteAllText(log, string.Join(Environment.NewLine,
+                    "--- 会话 A（默认选中） ---", first,
+                    "--- 切到会话 B ---", second,
+                    "--- 会话 B + 一个提问 ---", withQuestion));
+            }
+            catch (Exception error)
+            {
+                AppLog.Error("tabcheck", error);
+                File.WriteAllText(log, "failed: " + error);
+            }
+
+            FinishCheck();
+        };
+    }
 }
+
+// 窗口由 Avalonia 在框架初始化时创建，自检钩子挂到 DeskApp.Ready 上跟着走。
+DeskApp.Ready = (desk, window) => WireChecks(desk, window, args);
 
 try
 {
-    Application.Run(window);
+    DeskApp.Run(args);
 
     // 主循环正常结束（关窗口 / 主动退出）——这不是崩溃，清计数。
     CrashGuard.OnCleanExit();
-}
-catch (Exception error)
+}catch (Exception error)
 {
-    AppLog.Fatal("run", error, "Application.Run 抛出的异常（主循环已退出）");
+    AppLog.Fatal("run", error, "Avalonia 主循环抛出的异常（已退出）");
 
     // 这里拦不住进程终止才怪，先重启再往外抛，让退出码仍然是非 0。
     CrashGuard.TryRestart("run");
@@ -713,7 +1019,7 @@ static void InstallExceptionHooks()
         };
 
         // UI 线程的异常：记下来并继续跑，一个控件刷新失败不该让整个程序退出。
-        Application.DispatcherUnhandledException += e =>
+        Dispatcher.UIThread.UnhandledException += (_, e) =>
         {
             AppLog.Error("ui", e.Exception, "UI 线程/定时器里抛出的异常（已拦截，继续运行）");
             e.Handled = true;
