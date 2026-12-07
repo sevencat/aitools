@@ -418,11 +418,13 @@ Desk 默认只开局域网 host。**手机走的是 Octopus 服务器（中继�
 
 | 层 | 用谁的实现 |
 | --- | --- |
-| IDE 本地管道、JSON-RPC、会话/审批 | 自己写（`IdeConnection`），协议见 `docs/octopus-host-proxy.md` 第一节 |
+| IDE 本地管道、JSON-RPC、会话/审批 | 自己写（`IdeConnection`），协议见 `docs/desk-protocol.md` 第 1 节 |
 | 设备身份、配对、访问密码、安全通道、帧 | `Octopus.Remote`（官方库） |
 | host 监听、方法分派、ACP 数据结构 | `Octopus.Remote.Host`（官方库） |
 
 本项目只实现 `IHostWorkspace`（`DeskWorkspace`），把 `DeskModel` 里的消息/审批翻译成 ACP 条目。
+
+完整协议（管道报文形状、状态字段、远程方法与限额、已知偏差）见 `docs/desk-protocol.md`。
 
 ## 运行
 
