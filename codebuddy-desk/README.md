@@ -546,6 +546,92 @@ IDE 因**上下文超限**、请求失败或被打断而停下来等用户点「
 `--errorcheck` 覆盖解析（null / 字符串 / 对象带 code / 无 message 走 data 兜底 / 空正文转 error 片段），
 `--tabcheck` 覆盖界面（注入「上下文超限」→ `visible=True` 且标题带「出错」，清除后 `visible=False`）。
 
+## 审批卡片要显示「到底要做什么」
+
+以前审批卡片只有一行「⚠ 需要审批：PowerShell」，用户根本没法判断该不该放行 ——
+PowerShell 要跑什么？WebFetch 要访问哪个网址？全看不到。
+
+**根因是协议就这样**：IDE 的 `pendingPermissions` 只下发
+
+```
+{ requestId, title, options: [{ id, label, kind }] }
+```
+
+`title` 就是工具显示名（IDE 侧 `zns()` 里 `title: t.displayName`，**不是**工具参数）。
+
+**办法是按 id 反查**：`requestId` 就是工具调用的 `toolCallId`（IDE 侧 `requestId: t.toolCallId`），
+所以从消息流的 `tool-call` 里按 `tool.id` 找到那次调用，把参数取出来。
+
+```
+state.pendingPermissions[].requestId  ==  content[].tool.id
+```
+
+实现分三层：
+
+| 层 | 做什么 |
+| --- | --- |
+| `MessageParts.ExtractToolDetails` | 从 content 收集 `tool.id → 「工具名 + 完整参数」` |
+| `DeskModel.ConversationState.ToolDetails` | 按会话存起来（只在审批时需要，不挂在每个片段上） |
+| `DeskModel.Snapshot` | 给每个 `ApprovalSnapshot` 补 `Detail`，查不到则为 null |
+
+**详情与聊天流摘要的区别**（`DescribeToolRequest` vs `DescribeTool`）——这点很关键：
+
+| | 聊天流摘要 | 审批详情 |
+| --- | --- | --- |
+| 长度 | 截断 120 字符 | 命令/脚本 2000、路径 500 |
+| 行数 | 只取第一行 | 多行保留 |
+| 编码样板 | 剥掉 | 也剥掉（那是 Desk 注入的，不是用户要审的） |
+| 路径 | 压成「开头…文件名」 | 完整保留（审批要看准路径） |
+
+界面：命令放在带浅灰底和边框的方框里、**等宽字体**（`DeskTheme.MonoFont`），
+超过 1200 字符截断。等宽是刻意的 —— 审批时看错一个字符代价太大。
+
+某个工具的参数没命中已知字段时，把 `args` 原样贴出来（限 800 字符），总比只显示工具名有用。
+关联不到时优雅退化成只有标题。
+
+`--approvalcheck` 覆盖三类（命令 / 网址 / `mcp__` 前缀）+ 关联不到的情况；
+`--tabcheck` 与 `--approvalshot` 验证界面（`approval-shot.png`）。
+
+### 关联是否命中，看日志
+
+`permission` 这一行只在待审批集合变化时记一次：
+
+```
+permission · conv=… 待审批=1 可关联的工具调用=32 requestIds=call_00_…
+```
+
+若 `requestIds` 里的 id 和日志里工具调用的 id 形态不同，就说明这个假设不成立，得换关联方式。
+
+## 自动滚到底部（启动时 + 来新消息时）
+
+聊天界面默认行为：打开就在最新一条，来新消息跟着往下走。但**用户往上翻时不能打断**——
+否则想回看上文，每 250ms 一轮刷新就把他拽回底部。
+
+`ConversationView.WantBottom` 表示「是否跟随」，默认 true。判定规则：
+
+| 事件 | 处理 |
+| --- | --- |
+| 打开 / 首次渲染 | `Rows.Count == 0` → 直接贴底 |
+| 内容变长（`OffsetDelta≈0` 且 `ExtentDelta>0`） | **不改意愿**，只按现有意愿贴底 |
+| 用户滚动（`OffsetDelta≠0`） | `WantBottom = IsAtBottom()` —— 到底部就恢复跟随，离开就暂停 |
+
+中间那条是关键。流式输出的特征正是「offset 不动、extent 变大」，
+若把它当成「用户离开了底部」，跟随会在一句话说完之前就停掉 —— 这是这类功能最常见的坑。
+
+两个实现上的坑：
+
+- **不能靠 `Dispatcher.Post` 猜时机**。内容刚加进视觉树时 `Extent` 还是旧值，
+  立刻设 offset 会停在「上一屏的底部」，实测差整整一屏（`max=1885` 时停在 `1785`）。
+  正确做法是订阅 `ScrollViewer.ScrollChanged`，等 `Extent` 真的变了再滚；
+- **代码自己设 offset 也会触发 `ScrollChanged`**，必须用 `ApplyingScroll` 标记排除，
+  否则一次贴底会被当成「用户滚到了底部」。
+
+重建前先采样 `IsAtBottom`（重建会改 extent，之后再看就永远不在底部），
+并且只有内容形状真的变了（行数 + 末行签名 + 审批/提问数）才考虑滚动，
+避免每轮定时刷新都动一次滚动位置。
+
+`--scrollcheck` 覆盖四种情形：打开时贴底、来新消息跟随、**用户上翻后不被打断**、滚回底部后恢复跟随。
+
 ## 协议要点（为什么不需要重写 Octopus）
 
 | 层 | 用谁的实现 |
@@ -748,6 +834,15 @@ $env:CBD_HEALTHY_SECONDS='3'; .\bin\Debug\net11.0\CodeBuddyDesk.exe --healthyres
 
 # 报错/重试状态自检：state.error 的两种形态、空正文报错消息的转换
 .\bin\Debug\net11.0\CodeBuddyDesk.exe --errorcheck
+
+# 审批详情自检：requestId 反查工具参数的三种情形 + 关联不到时的退化
+.\bin\Debug\net11.0\CodeBuddyDesk.exe --approvalcheck
+
+# 审批卡片截图：渲染到 approval-shot.png，肉眼核对等宽与换行
+.\bin\Debug\net11.0\CodeBuddyDesk.exe --approvalshot
+
+# 自动滚动自检：启动贴底、新消息跟随、用户上翻不被打断、回到底部恢复跟随
+.\bin\Debug\net11.0\CodeBuddyDesk.exe --scrollcheck
 ```
 
 **所有自检都可以加 `--hold`**：程序写完日志后不退出，窗口和弹窗都留着给你看。
@@ -822,6 +917,8 @@ dotnet run --project octopus-proxy\ProxyProbe -- "octopus://pair?v=1&id=…&fp=�
 | Material 标签条 | ✅ 离屏渲染核对：实例层蓝条 + 会话层 teal 条，选中项都是白色下划线，两处内容区都未被底色渗透 |
 | 状态行已去掉 | ✅ 截图核对：蓝条下直接是青条，中间那行「已连接 · 路径 · N 个对话」不再占位；断线改在 tab 标题上显示「未连接」 |
 | 报错/重试可见 | ✅ `--errorcheck` 5 项全过；`--tabcheck`：注入上下文超限 → `visible=True` + 标题「出错」，清除后 `visible=False` |
+| 审批显示具体内容 | ✅ 命令 / 网址 / `mcp__` 前缀三类都反查成功；注入 `Get-ChildItem …` 后卡片显示完整命令（`approval-shot.png` 已核对等宽与换行）；关联不到时优雅退化 |
+| 自动滚到底部 | ✅ `--scrollcheck` 4 项全过；真实数据启动后截图确认落在最新处（消息区底部紧邻输入框） |
 | 依赖裁剪 | ✅ MewUI DLL 9→3，全部 DLL 17→7；Direct2D 下界面/二维码/弹窗/发布版均正常 |
 | 字号 | ✅ 出厂 12/11/14/18/22 基线高 28 → 生效 14/12/16/20/24 基线高 32；字体 `Microsoft YaHei UI` |
 

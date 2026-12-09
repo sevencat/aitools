@@ -117,11 +117,17 @@ public sealed class DeskModel
         }
     }
 
-    public void UpsertMessage(IdeInstance instance, string conversationId, string messageId, string role, string text, bool streaming, IReadOnlyList<MessagePart>? parts = null)
+    public void UpsertMessage(IdeInstance instance, string conversationId, string messageId, string role, string text, bool streaming, IReadOnlyList<MessagePart>? parts = null, IReadOnlyDictionary<string, string>? toolDetails = null)
     {
         lock (_gate)
         {
             var conversation = GetConversation(instance, conversationId);
+
+            // 工具调用的详细请求按 id 存起来，审批卡片要用来显示「到底要做什么」。
+            if (toolDetails is { Count: > 0 })
+            {
+                foreach (var (id, detail) in toolDetails) conversation.ToolDetails[id] = detail;
+            }
 
             // 没有分片时（自检灌入的纯文本）当成单个正文片段。
             parts ??= string.IsNullOrWhiteSpace(text) ? [] : [new MessagePart(MessagePart.KindText, text)];
@@ -288,13 +294,20 @@ public sealed class DeskModel
                             [.. message.Parts], message.At));
                     }
 
+                    // 审批项补上「到底要做什么」：按 requestId 反查工具调用的完整参数。
+                    var pending = conversation.Pending
+                        .Select(a => a.Detail is not null
+                            ? a
+                            : a with { Detail = conversation.ToolDetails.GetValueOrDefault(a.RequestId) })
+                        .ToList();
+
                     conversations.Add(new ConversationSnapshot(
                         conversation.Id,
                         string.IsNullOrWhiteSpace(conversation.Title) ? "(未命名对话)" : conversation.Title,
                         conversation.Activity,
                         conversation.HasInflight,
                         messages,
-                        [.. conversation.Pending],
+                        pending,
                         [.. conversation.Questions],
                         conversation.Error));
                 }
@@ -361,6 +374,12 @@ public sealed class DeskModel
         public string Title { get; set; } = "";
         public string Activity { get; set; } = "unknown";
         public bool HasInflight { get; set; }
+
+        /// <summary>
+        /// 工具调用 id → 「工具名 + 完整参数」。审批卡片的 <c>requestId</c> 就是这个 id，
+        /// 用它反查才能在界面上显示「PowerShell 要跑什么命令」。
+        /// </summary>
+        public Dictionary<string, string> ToolDetails { get; } = new(StringComparer.Ordinal);
 
         /// <summary>这一轮的异常说明；null 表示没有错误。</summary>
         public string? Error { get; set; }

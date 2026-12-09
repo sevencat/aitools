@@ -1,9 +1,6 @@
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using NLog;
-using NLog.Config;
-using NLog.Targets;
 
 namespace CodeBuddyDesk;
 
@@ -15,15 +12,24 @@ namespace CodeBuddyDesk;
 /// 而这几样在不同工具、不同版本里写法并不统一。没有原始记录时，一旦显示歪了就只能靠猜。
 ///
 /// 输出：exe 同目录的 <c>messages.log</c>，一条消息一行 JSON（便于 grep，也便于贴给人看），
-/// 按天归档、保留 7 份。用 NLog 是因为这些滚动/保留策略它现成就有，不必自己写。
+/// 按天归档、保留 7 份。
+///
+/// 实现上刻意不用 NLog：之前那版走 NLog 的全局 <c>LogManager</c>，写入时会卡死
+/// （attach 线程停在第一条消息上，整条会话渲染不出来）。这里就是最朴素的
+/// <see cref="File.AppendAllText(string, string, Encoding)"/> + 锁，和 <see cref="AppLog"/> 一致。
+/// 抓包是辅助功能，绝不能反过来影响主流程。
 /// </summary>
 internal static class MessageLog
 {
     private const int MaxRawChars = 8000;
 
+    /// <summary>单个文件超过这个大小就换成「带序号」的新文件，避免一个日志涨到几百兆。</summary>
+    private const long MaxBytes = 32L * 1024 * 1024;
+
+    /// <summary>保留多少天的归档。</summary>
+    private const int KeepDays = 7;
+
     private static readonly object Gate = new();
-    private static Logger? _log;
-    private static bool _failed;
 
     /// <summary>
     /// 每个 messageId 上次写入的内容指纹。流式输出时同一条消息会被推几十次，
@@ -31,46 +37,24 @@ internal static class MessageLog
     /// </summary>
     private static readonly Dictionary<string, int> LastSeen = new(StringComparer.Ordinal);
 
+    private static bool _enabled;
+    private static int _segment;
+
     /// <summary>启动时调用一次；重复调用无副作用。</summary>
     public static void Init()
     {
-        lock (Gate)
+        _enabled = true;
+
+        try
         {
-            if (_log is not null || _failed) return;
-
-            try
-            {
-                var config = new LoggingConfiguration();
-
-                var file = new FileTarget("messages")
-                {
-                    FileName = Path.Combine(AppPaths.StateDirectory, "messages.log"),
-
-                    // 一条一行：时间 + 已序列化好的 JSON。不加任何前缀，方便直接喂给 jq。
-                    Layout = "${longdate} ${message}",
-
-                    // NLog 6 用 ArchiveSuffixFormat 指定归档名，ArchiveNumbering 已废弃。
-                    ArchiveEvery = FileArchivePeriod.Day,
-                    ArchiveSuffixFormat = ".{0:yyyyMMdd}",
-                    MaxArchiveFiles = 7,
-                    KeepFileOpen = true,
-                    Encoding = Encoding.UTF8
-                };
-
-                config.AddRule(LogLevel.Trace, LogLevel.Fatal, file);
-
-                LogManager.Configuration = config;
-                _log = LogManager.GetLogger("messages");
-
-                AppLog.Info("messages", "消息抓包日志已启用：" + file.FileName);
-            }
-            catch (Exception error)
-            {
-                // 日志本身不能影响主程序：初始化失败就彻底关掉，别每次写都抛。
-                _failed = true;
-                AppLog.Error("messages", error, "消息抓包日志初始化失败，已停用");
-            }
+            Prune();
         }
+        catch (Exception)
+        {
+            // 清理旧归档失败不影响写入。
+        }
+
+        AppLog.Info("messages", "消息抓包日志已启用：" + FilePath);
     }
 
     /// <summary>
@@ -85,8 +69,7 @@ internal static class MessageLog
         IReadOnlyList<MessagePart> parts,
         bool streaming)
     {
-        var log = _log;
-        if (log is null) return;
+        if (!_enabled) return;
 
         try
         {
@@ -115,11 +98,74 @@ internal static class MessageLog
                 ["raw"] = RawToJson(content)
             };
 
-            log.Info(payload.ToJsonString(Compact));
+            Append($"{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss.fff} {payload.ToJsonString(Compact)}{Environment.NewLine}");
         }
         catch (Exception)
         {
             // 抓包失败不该影响消息处理。
+        }
+    }
+
+    private static void Append(string line)
+    {
+        lock (Gate)
+        {
+            var path = FilePath;
+
+            try
+            {
+                var info = new FileInfo(path);
+
+                if (info.Exists && info.Length > MaxBytes)
+                {
+                    _segment++;
+                }
+            }
+            catch (Exception)
+            {
+                // 拿不到大小就照样追加。
+            }
+
+            File.AppendAllText(path, line, Encoding.UTF8);
+        }
+    }
+
+    /// <summary>当天的文件；同一天里写完一个就换下一个，避免单文件无限涨。</summary>
+    public static string FilePath
+    {
+        get
+        {
+            var day = DateTimeOffset.Now.ToString("yyyyMMdd");
+            var suffix = _segment == 0 ? "" : $".{_segment}";
+
+            return Path.Combine(AppPaths.StateDirectory, $"messages-{day}{suffix}.log");
+        }
+    }
+
+    /// <summary>自检用：强制把缓冲写到磁盘（现在是同步写，这里保留接口）。</summary>
+    public static void Flush()
+    {
+    }
+
+    /// <summary>删掉超过保留天数的归档。</summary>
+    private static void Prune()
+    {
+        var directory = AppPaths.StateDirectory;
+        if (!Directory.Exists(directory)) return;
+
+        foreach (var file in Directory.EnumerateFiles(directory, "messages-*.log"))
+        {
+            try
+            {
+                if (DateTime.Now - File.GetLastWriteTime(file) > TimeSpan.FromDays(KeepDays))
+                {
+                    File.Delete(file);
+                }
+            }
+            catch (Exception)
+            {
+                // 正被别的进程占着就跳过。
+            }
         }
     }
 
@@ -177,14 +223,5 @@ internal static class MessageLog
         return text.Length <= MaxRawChars
             ? JsonValue.Create(text)
             : JsonValue.Create(text[..MaxRawChars] + $"…（已截断，共 {text.Length} 字符）");
-    }
-
-    /// <summary>自检用：日志文件路径。</summary>
-    public static string FilePath => Path.Combine(AppPaths.StateDirectory, "messages.log");
-
-    /// <summary>自检用：强制把缓冲写到磁盘。</summary>
-    public static void Flush()
-    {
-        try { LogManager.Flush(); } catch (Exception) { }
     }
 }

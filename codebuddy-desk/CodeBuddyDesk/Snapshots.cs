@@ -8,7 +8,17 @@ public sealed record OptionSnapshot(string Id, string Label, string? Kind);
 /// 一次待处理的审批或确认请求。只有未处理的会留在这里：
 /// 处理掉之后就不再保留（历史上允许删除），未处理的绝不删除。
 /// </summary>
-public sealed record ApprovalSnapshot(string RequestId, string Title, IReadOnlyList<OptionSnapshot> Options);
+/// <param name="Detail">
+/// 到底要做什么：工具名 + 完整参数（命令 / 网址 / 路径）。
+/// IDE 下发的 <see cref="Title"/> 只是工具显示名（"PowerShell"），
+/// 光看它无法判断该不该放行；这里是按 <c>requestId == tool.id</c> 从消息流里反查出来的。
+/// 查不到时为 null，界面退回只显示标题。
+/// </param>
+public sealed record ApprovalSnapshot(
+    string RequestId,
+    string Title,
+    IReadOnlyList<OptionSnapshot> Options,
+    string? Detail = null);
 
 public sealed record MessageSnapshot(
     string Id,

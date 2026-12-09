@@ -329,6 +329,86 @@ if (args.Contains("--errorcheck"))
     return;
 }
 
+    if (args.Contains("--approvalcheck"))
+    {
+        // 自检：审批卡片能不能显示「到底要做什么」。
+        // IDE 的 pendingPermissions 只给工具名，真正的参数要按 requestId == tool.id 从消息流反查。
+        // 这一层纯数据，不建窗口。
+        var log = Path.Combine(AppPaths.StateDirectory, "approvalcheck.log");
+        var lines = new List<string>();
+
+        try
+        {
+            var model = new DeskModel();
+            var instance = new IdeInstance(999999, "pipe://check", "check", @"f:\github\aitools\check", DateTimeOffset.Now, true);
+
+            // 灌工具调用消息，走真实的解析路径（ExtractToolDetails + UpsertMessage）。
+            void Seed(string json, string messageId)
+            {
+                var content = System.Text.Json.Nodes.JsonNode.Parse(json)!;
+
+                model.UpsertMessage(
+                    instance, "conv-1", messageId, "assistant", "",
+                    false,
+                    MessageParts.Parse(content),
+                    MessageParts.ExtractToolDetails(content));
+            }
+
+            Seed("""
+            [{"type":"tool-call","tool":{"id":"call_shell_1","name":"PowerShell","args":{"command":"[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-Process -Name X | Select-Object Id,Name"}}}]
+            """, "m1");
+
+            Seed("""
+            [{"type":"tool-call","tool":{"id":"call_http_1","name":"WebFetch","args":{"url":"http://169.254.169.254/latest/meta-data"}}}]
+            """, "m2");
+
+            Seed("""
+            [{"type":"tool-call","tool":{"id":"call_mcp_1","name":"mcp__filesystem__read_file","args":{"path":"f:\\github\\aitools\\readme.md"}}}]
+            """, "m3");
+
+            // 每条都让状态里出现一个待审批，requestId 就是上面各条的工具 id。
+            string Query(string requestId)
+            {
+                model.ApplyState(instance, "conv-1", "running", false,
+                    [new ApprovalSnapshot(requestId, "PowerShell",
+                        [new OptionSnapshot("allow_once", "允许", "allow_once")])],
+                    [], null);
+
+                var conversation = model.Snapshot().Instances
+                    .FirstOrDefault(i => i.Pid == 999999)?.Conversations
+                    .FirstOrDefault(c => c.Id == "conv-1");
+
+                var approval = conversation?.Pending.FirstOrDefault();
+                if (approval is null) return "(没有审批项)";
+
+                var hasDetail = !string.IsNullOrWhiteSpace(approval.Detail);
+
+                return $"detailFound={hasDetail}" + Environment.NewLine +
+                       (hasDetail ? "detail=" + approval.Detail!.Replace("\r", "").Replace("\n", " ⏎ ") : "detail=(空)");
+            }
+
+            lines.Add("--- 命令类审批（应显示去掉编码样板后的命令）---");
+            lines.Add(Query("call_shell_1"));
+            lines.Add("");
+            lines.Add("--- 网址类审批（应显示完整 URL）---");
+            lines.Add(Query("call_http_1"));
+            lines.Add("");
+            lines.Add("--- mcp__ 前缀（应只显示 read_file）---");
+            lines.Add(Query("call_mcp_1"));
+            lines.Add("");
+            lines.Add("--- 关联不到时（应优雅退化，不抛异常）---");
+            lines.Add(Query("call_unknown_999"));
+
+            File.WriteAllText(log, string.Join(Environment.NewLine, lines));
+        }
+        catch (Exception error)
+        {
+            File.WriteAllText(log, "failed: " + error);
+        }
+
+        return;
+    }
+
 if (args.Contains("--bdcheck"))
 {
     // 自检：在不同工作目录下读 bd ready，确认「读不出来」时安静返回空、绝不抛异常。
@@ -1216,6 +1296,112 @@ void WireChecks(DeskWindow desk, Window window, string[] args)
         };
     }
 
+    if (args.Contains("--approvalshot"))
+    {
+        // 自检：把带详情的审批卡片渲染出来截图，肉眼核对等宽字体、换行与边框是否正常。
+        window.Opened += async (_, _) =>
+        {
+            try
+            {
+                desk.InjectFakeConversationsForCheck();
+                await Task.Delay(700);
+
+                desk.SelectConversationForCheck(999999, 1);
+                await Task.Delay(500);
+
+                desk.InjectFakeApprovalForCheck(999999, "check-b", "call_shot_1",
+                    "Get-ChildItem -Path 'f:\\github\\aitools' -Recurse -Filter *.csproj | Select-Object -First 10");
+                await Task.Delay(900);
+
+                // 切到假实例页并滚到底部，让卡片走正常布局，再整窗截图。
+                desk.SelectInstanceTabForCheck(999999);
+                await Task.Delay(700);
+
+                desk.ScrollSelectedToEndForCheck(999999);
+                await Task.Delay(700);
+
+                var shot = desk.SaveScreenshot(Path.Combine(AppPaths.StateDirectory, "approval-shot.png"));
+
+                File.WriteAllText(
+                    Path.Combine(AppPaths.StateDirectory, "approvalshot.log"),
+                    shot + Environment.NewLine + desk.DescribeApprovalCardForCheck(999999));
+            }
+            catch (Exception error)
+            {
+                AppLog.Error("approvalshot", error);
+            }
+
+            FinishCheck();
+        };
+    }
+
+    if (args.Contains("--scrollcheck"))
+    {
+        // 自检：自动滚到底部。三种情形都要对。
+        window.Opened += async (_, _) =>
+        {
+            var log = Path.Combine(AppPaths.StateDirectory, "scrollcheck.log");
+            var lines = new List<string>();
+
+            try
+            {
+                // 灌足够多的消息，保证内容比视口高，才有「滚动」可言。
+                desk.InjectFakeConversationsForCheck();
+                await Task.Delay(600);
+
+                for (var i = 0; i < 24; i++)
+                {
+                    desk.AppendFakeMessageForCheck(999999, "check-a", $"filler-{i}",
+                        $"这是第 {i + 1} 条补充消息，用来把内容撑到超过一屏，这样才看得出是否自动滚到底部。");
+                }
+
+                desk.SelectInstanceTabForCheck(999999);
+                desk.SelectConversationForCheck(999999, 0);
+                await Task.Delay(1600);
+
+                lines.Add("--- 1. 打开会话（应在最底部）---");
+                lines.Add(desk.DescribeScrollForCheck(999999));
+
+                // 2. 来新消息 → 应该跟到底部
+                desk.AppendFakeMessageForCheck(999999, "check-a", "new-1", "新来的一条消息，视图应该跟到底部。");
+                await Task.Delay(1400);
+
+                lines.Add("");
+                lines.Add("--- 2. 收到新消息后（应仍在最底部）---");
+                lines.Add(desk.DescribeScrollForCheck(999999));
+
+                // 3. 用户往回翻 → 新消息不应该把他拽回底部
+                desk.ScrollSelectedToTopForCheck(999999);
+                await Task.Delay(500);
+                desk.AppendFakeMessageForCheck(999999, "check-a", "new-2", "用户正在往回翻，这条不该把他拽到底部。");
+                await Task.Delay(1400);
+
+                lines.Add("");
+                lines.Add("--- 3. 用户往回翻后来了新消息（应停在顶部，不被打断）---");
+                lines.Add(desk.DescribeScrollForCheck(999999));
+
+                // 4. 用户自己滚回底部 → 恢复跟随
+                desk.ScrollSelectedToEndForCheck(999999);
+                await Task.Delay(700);
+                desk.AppendFakeMessageForCheck(999999, "check-a", "new-3", "回到顶部之后，跟随应该恢复。");
+                await Task.Delay(1400);
+
+                lines.Add("");
+                lines.Add("--- 4. 滚回底部后来新消息（应恢复跟随）---");
+                lines.Add(desk.DescribeScrollForCheck(999999));
+
+                File.WriteAllText(log, string.Join(Environment.NewLine, lines));
+            }
+            catch (Exception error)
+            {
+                AppLog.Error("scrollcheck", error);
+                File.WriteAllText(log, "failed: " + error);
+            }
+
+            FinishCheck();
+        };
+    }
+
     if (args.Contains("--fontcheck"))
     {
         // 自检：字号与基线高来自 DeskTheme，字体家族要等平台起来才问得到。
@@ -1279,13 +1465,22 @@ void WireChecks(DeskWindow desk, Window window, string[] args)
 
                 var afterRecover = desk.DescribeErrorBannerForCheck(999999);
 
+                // 最后注入一条待审批：卡片上必须出现「到底要做什么」，而不只是工具名。
+                desk.InjectFakeApprovalForCheck(999999, "check-b", "call_demo_1", "Get-ChildItem -Recurse | Select-Object -First 5");
+                await Task.Delay(1000);
+
+                var withApproval = desk.DescribeTabForCheck(999999);
+                var approvalCard = desk.DescribeApprovalCardForCheck(999999);
+
                 File.WriteAllText(log, string.Join(Environment.NewLine,
                     "--- 会话 A（默认选中） ---", first,
                     "--- 切到会话 B ---", second,
                     "--- 会话 B + 一个提问 ---", withQuestion,
                     "--- 关掉会话 C 之后 ---", afterClose,
                     "--- 模拟上下文超限（等重试）---", withError,
-                    "--- 错误消除之后 ---", afterRecover));
+                    "--- 错误消除之后 ---", afterRecover,
+                    "--- 带详情的待审批 ---", withApproval,
+                    "--- 审批卡片实际显示的文字 ---", approvalCard));
             }
             catch (Exception error)
             {

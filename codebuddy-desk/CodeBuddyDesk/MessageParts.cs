@@ -12,6 +12,12 @@ public sealed record MessagePart(string Kind, string Text)
 
     /// <summary>报错（IDE 里那条「出错了 / 可重试」的提示）。</summary>
     public const string KindError = "error";
+
+    /// <summary>
+    /// 工具调用的 id（仅 <see cref="KindTool"/> 有值）。
+    /// 审批卡片的 <c>requestId</c> 就是这个字段，靠它才能把「待审批 PowerShell」和真正要跑的命令对上。
+    /// </summary>
+    public string? Ref { get; init; }
 }
 
 /// <summary>
@@ -68,7 +74,14 @@ public static class MessageParts
                     break;
 
                 case "tool-call" when block["tool"] is JsonObject tool:
-                    Add(result, MessagePart.KindTool, DescribeTool(tool));
+                    var summary = DescribeTool(tool);
+                    var callId = tool["id"]?.GetValue<string>();
+
+                    // 摘要一律显示；补上 id 是为了让审批卡片能反查这次调用的完整参数。
+                    result.Add(new MessagePart(MessagePart.KindTool, summary)
+                    {
+                        Ref = string.IsNullOrWhiteSpace(callId) ? null : callId
+                    });
                     break;
             }
         }
@@ -76,8 +89,34 @@ public static class MessageParts
         return result;
     }
 
-    private static void Add(List<MessagePart> target, string kind, string? text)
+    /// <summary>
+    /// 从 content 里收集「工具调用 id → 详细请求」。审批卡片用它显示到底要做什么。
+    ///
+    /// 单独走一遍而不是塞进 <see cref="MessagePart"/>：详情可达上千字符且只在审批时需要，
+    /// 挂在每个片段上会让长会话的渲染快照变重。
+    /// </summary>
+    public static Dictionary<string, string> ExtractToolDetails(JsonNode? content)
     {
+        var result = new Dictionary<string, string>(StringComparer.Ordinal);
+
+        if (content is not JsonArray parts) return result;
+
+        foreach (var part in parts)
+        {
+            if (part is not JsonObject block) continue;
+            if (block["type"]?.GetValue<string>() != "tool-call") continue;
+            if (block["tool"] is not JsonObject tool) continue;
+
+            var id = Text(tool["id"]);
+            if (id.Length == 0) continue;
+
+            result[id] = DescribeToolRequest(tool);
+        }
+
+        return result;
+    }
+
+    private static void Add(List<MessagePart> target, string kind, string? text)    {
         if (string.IsNullOrWhiteSpace(text)) return;
 
         var clean = text.Trim();
@@ -113,6 +152,97 @@ public static class MessageParts
 
         // 摘要必须是一行：路径或命令里若带换行，会把整个列表撑乱。
         return OneLine(line);
+    }
+
+    /// <summary>
+    /// 审批卡片要显示的「到底要做什么」：工具名 + 具体内容（命令 / 网址 / 路径）。
+    ///
+    /// 与 <see cref="DescribeTool"/> 的区别：那是聊天流里的一行摘要，会截断到 120 字符、只取第一行、
+    /// 剥掉编码样板。审批时这些恰恰是**用户要判断的东西**，所以这里保留完整命令与多行。
+    ///
+    /// 背景：IDE 的 <c>pendingPermissions</c> 只下发 <c>{requestId, title, options}</c>，
+    /// 其中 <c>title</c> 就是工具显示名（"PowerShell"），光靠它无法判断该不该放行。
+    /// 真正的参数在消息流的 tool-call 里，按 <c>requestId == tool.id</c> 关联。
+    /// </summary>
+    public static string DescribeToolRequest(JsonObject tool)
+    {
+        var name = ToolDisplayName(tool);
+        var args = tool["args"] as JsonObject ?? [];
+        var detail = RequestDetail(args);
+
+        return detail.Length == 0 ? name : $"{name}\n{detail}";
+    }
+
+    /// <summary>工具显示名。name 缺失时退到 title，但要避开「开始时间：…」这类 UI 文案。</summary>
+    public static string ToolDisplayName(JsonObject tool)
+    {
+        var raw = Text(tool["name"]);
+
+        if (raw.Length > 0)
+        {
+            // mcp__server__tool 只留最后一段，前面那堆命名空间对判断没帮助。
+            var parts = raw.Split("__", StringSplitOptions.RemoveEmptyEntries);
+            return parts.Length > 1 ? parts[^1] : raw;
+        }
+
+        var title = Text(tool["title"]);
+        return FallbackText(title, "") is { Length: > 0 } fallback ? fallback : "工具调用";
+    }
+
+    /// <summary>挑出最值得看的那一个参数，多行保留。</summary>
+    private static string RequestDetail(JsonObject args)
+    {
+        // 命令类：完整保留（含多行），只去掉编码样板前缀。
+        var command = Text(args["command"]);
+
+        if (command.Length == 0 && args["commands"] is JsonArray steps && steps.Count > 0)
+        {
+            command = Text(steps[0]);
+        }
+
+        if (command.Length > 0) return Trim(StripEncodingPreamble(command), 2000);
+
+        // 网址类：HTTP 访问确认卡片的关键就是这个地址。
+        var url = Text(args["url"]);
+        if (url.Length > 0) return Trim(url, 500);
+
+        // 脚本 / 代码类。
+        var script = Text(args["script"]);
+        if (script.Length > 0) return Trim(script, 2000);
+
+        // 文件类：路径要完整，别压成「开头…文件名」。
+        foreach (var key in new[] { "file_path", "path", "filePath", "notebook_path" })
+        {
+            var path = Text(args[key]);
+            if (path.Length > 0) return Trim(path, 500);
+        }
+
+        var pattern = Text(args["pattern"]);
+        if (pattern.Length > 0)
+        {
+            var where = Text(args["path"]) is { Length: > 0 } p ? $"  (在 {p})" : "";
+            return Trim(pattern + where, 500);
+        }
+
+        // 都没命中：把参数原样贴出来（限制长度），总比只显示一个工具名有用。
+        return args.Count == 0 ? "" : Trim(args.ToJsonString(), 800);
+    }
+
+    /// <summary>去掉 `[Console]::OutputEncoding=…;` 这类编码样板，它们是 Desk 注入的，不是用户要审的命令。</summary>
+    private static string StripEncodingPreamble(string command)
+    {
+        var segments = command.Split(';');
+
+        var kept = segments
+            .SkipWhile(segment =>
+                segment.Contains("OutputEncoding", StringComparison.OrdinalIgnoreCase)
+                || segment.Contains("BD_OUTPUT_ENCODING", StringComparison.OrdinalIgnoreCase)
+                || segment.TrimStart().StartsWith("chcp", StringComparison.OrdinalIgnoreCase))
+            .ToArray();
+
+        var result = kept.Length > 0 ? string.Join(';', kept) : command;
+
+        return result.Trim();
     }
 
     /// <summary>按工具名认。名字做归一化，容忍 mcp__ / 驼峰 / 下划线等写法。</summary>

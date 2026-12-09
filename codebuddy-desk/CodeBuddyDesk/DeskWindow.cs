@@ -22,6 +22,15 @@ public sealed class DeskWindow
     private readonly DeskModel _model;
     private readonly List<IdeConnection> _connections = [];
 
+    /// <summary>
+    /// 已经判死、主动关掉的实例：pid → 当时的端点签名。
+    /// 签名不变就一直不再接入；IDE 重启后令牌/管道会变，签名不同就自动恢复。
+    /// </summary>
+    private readonly Dictionary<int, string> _abandoned = [];
+
+    /// <summary>上次清理残留实例文件的时间，一分钟扫一次就够。</summary>
+    private DateTimeOffset _prunedAt = DateTimeOffset.MinValue;
+
     private readonly Label _status = new Label().Text("启动中…");
 
     private readonly OctopusHostRunner _host;
@@ -601,6 +610,24 @@ public sealed class DeskWindow
     /// </summary>
     private void SyncInstances(bool forceReconnect = false)
     {
+        // 手动刷新是一次明确的「再试一次」：之前判死的实例也重新接。
+        if (forceReconnect) _abandoned.Clear();
+
+        // 目录里躺着的死文件顺手清掉（启动时先清一次），别让它无限堆积。
+        if (DateTimeOffset.Now - _prunedAt > TimeSpan.FromMinutes(1))
+        {
+            _prunedAt = DateTimeOffset.Now;
+
+            var pruned = IdeInstanceScanner.PruneDead();
+            if (pruned > 0) AppLog.Info("scan", $"清理已退出实例留下的残留文件 {pruned} 个");
+        }
+
+        if (ReapUnresponsive())
+        {
+            _renderedRevision = -1;
+            SafeRefresh();
+        }
+
         IReadOnlyList<IdeInstance> scanned;
 
         try
@@ -612,6 +639,10 @@ public sealed class DeskWindow
             AppLog.Error("scan", error, "扫描 IDE 实例失败");
             return;
         }
+
+        // 判死过的实例只要端点没变就不再接回来：否则扫描一到又连、连不上又判死，来回抖。
+        // IDE 重启会换令牌/管道，端点变了说明是个新进程，照常接入。
+        scanned = [.. scanned.Where(i => !_abandoned.TryGetValue(i.Pid, out var signature) || signature != Endpoint(i))];
 
         var plan = InstanceSync.Plan(
             [.. _connections.Select(c => c.Instance)],
@@ -660,6 +691,38 @@ public sealed class DeskWindow
             _renderedRevision = -1;
             SafeRefresh();
         }
+    }
+
+    /// <summary>端点签名：管道名 + 令牌。IDE 重启必换令牌，签名也就变了。</summary>
+    private static string Endpoint(IdeInstance instance) => instance.Socket + "|" + instance.Token;
+
+    /// <summary>
+    /// 关掉长时间没反应的实例。判断在 <see cref="IdeConnection"/> 里做（连续连接失败或会话列表
+    /// 反复超时），这里只负责「真的关掉」：断管道、清模型、记下端点，别让它下轮扫描又被接回来。
+    /// </summary>
+    /// <returns>是否关掉了一些。</returns>
+    private bool ReapUnresponsive()
+    {
+        var reaped = false;
+
+        foreach (var connection in _connections.ToArray())
+        {
+            if (!connection.IsUnresponsive) continue;
+
+            var pid = connection.Instance.Pid;
+
+            _connections.Remove(connection);
+            AppLog.Run("dispose-connection", async () => await connection.DisposeAsync());
+
+            // 连标签页一起去掉：留个永远「未连接」的空页只会让人以为还能救。
+            _model.RemoveInstance(pid);
+            _abandoned[pid] = Endpoint(connection.Instance);
+
+            reaped = true;
+            AppLog.Info("scan", $"实例长时间无反应，已关闭 pid={pid} cwd={connection.Instance.Cwd}");
+        }
+
+        return reaped;
     }
 
     private void ConnectInstance(IdeInstance instance)
@@ -1013,7 +1076,12 @@ public sealed class DeskWindow
 
         var item = new TabItem { Header = "会话", Content = body, Classes = { "conversation" } };
 
-        return new ConversationView(conversationId, item, messageList, scroll, banner);
+        var view = new ConversationView(conversationId, item, messageList, scroll, banner);
+
+        // 订阅滚动：既用来记「用户是否在往回翻」，也用来在内容变长时继续跟随。
+        scroll.ScrollChanged += (_, e) => OnScrollChanged(view, e);
+
+        return view;
     }
 
     /// <summary>
@@ -1064,6 +1132,61 @@ public sealed class DeskWindow
             || text.Contains("过长");
     }
 
+    /// <summary>距底部多少像素以内算「还在底部」。留一点余量，免得差几像素就不跟随了。</summary>
+    private const double BottomTolerance = 24;
+
+    /// <summary>内容是否已经贴在底部（没有滚动条时一律算贴底）。</summary>
+    private static bool IsAtBottom(ScrollViewer scroll)
+    {
+        // 内容还没布局（未选中的会话页）或本来就装得下：都算贴底，切过去时才有「跟随」。
+        if (scroll.Extent.Height <= scroll.Viewport.Height + 1) return true;
+
+        return scroll.Offset.Y + scroll.Viewport.Height >= scroll.Extent.Height - BottomTolerance;
+    }
+
+    /// <summary>
+    /// 只把滚动位置顶到底部，不改「是否跟随」的意愿。
+    ///
+    /// 时机问题必须交给事件：内容刚加进视觉树时 Extent 还是旧值，
+    /// 立刻设 offset 会停在「上一屏的底部」（实测差一屏）。等 Extent 真的变了再滚才准。
+    /// </summary>
+    private static void ApplyBottom(ConversationView view)
+    {
+        var target = Math.Max(0, view.Scroll.Extent.Height - view.Scroll.Viewport.Height);
+
+        if (Math.Abs(view.Scroll.Offset.Y - target) < 0.5) return;
+
+        view.ApplyingScroll = true;
+
+        try
+        {
+            view.Scroll.Offset = new Vector(0, target);
+        }
+        finally
+        {
+            view.ApplyingScroll = false;
+        }
+    }
+
+    /// <summary>
+    /// 记下「用户当前是想跟着最新内容，还是正在往回翻」。
+    ///
+    /// 必须区分用户滚动与内容变长：流式输出时 offset 不动、Extent 变大，
+    /// 若把它当成「用户离开了底部」就会停掉跟随 —— 这是这类功能最常见的坑。
+    /// </summary>
+    private static void OnScrollChanged(ConversationView view, ScrollChangedEventArgs e)
+    {
+        // 自己设 offset 引发的事件不算用户意图。
+        if (view.ApplyingScroll) return;
+
+        var contentGrew = Math.Abs(e.OffsetDelta.Y) < 0.01 && Math.Abs(e.ExtentDelta.Y) > 0.01;
+
+        if (!contentGrew) view.WantBottom = IsAtBottom(view.Scroll);
+
+        // 跟随中：内容一长就继续顶到底（流式输出会连续触发多次）。
+        if (view.WantBottom) ApplyBottom(view);
+    }
+
     private void RebuildMessages(InstanceTab tab, ConversationView view, ConversationSnapshot conversation)
     {
         // 这一轮要显示的消息行（既没片段、也不在输出的消息只会在屏幕上留个空标题，跳过）。
@@ -1075,6 +1198,20 @@ public sealed class DeskWindow
 
             targets.Add((message.Id, Signature(message), message));
         }
+
+        // 这一轮结束时要不要把视图拉到最下面。
+        //
+        // 判断必须在重建<b>之前</b>采样：重建会改 Extent，之后再看就永远「不在底部」了。
+        // 而且只在内容真的变了时候才滚 —— 否则每 250ms 一轮刷新都会把正在往回翻的用户拽回底部。
+        var shape = targets.Count == 0
+            ? "0"
+            : $"{targets.Count}|{targets[^1].Signature}|{conversation.Pending.Count}|{conversation.OpenQuestions.Count}";
+
+        var changed = view.LastShape != shape;
+        view.LastShape = shape;
+
+        // 空视图（首次打开、切到新会话）一律贴底：这两处正是「启动时要在最下面」的场景。
+        var stick = view.Rows.Count == 0 || IsAtBottom(view.Scroll);
 
         // 和上次渲染的结果对齐，找出第一处不同：流式输出时只有最后一条在变，
         // 前面几十条原样留着，连视觉树都不重新挂——重新挂载同样要走一遍测量。
@@ -1140,6 +1277,14 @@ public sealed class DeskWindow
         if (first)
         {
             view.MessageList.Add(new Label().Text("（这个会话还没有消息）"));
+        }
+
+        // 新消息 / 新审批 / 新提问到达，且用户原本就在底部：跟到最下面。
+        // 用户主动往上翻时 WantBottom 已被 OnScrollChanged 置为 false，这里不会打扰他。
+        if (changed && stick)
+        {
+            view.WantBottom = true;
+            ApplyBottom(view);
         }
     }
 
@@ -1244,8 +1389,27 @@ public sealed class DeskWindow
 
     private Control ApprovalView(InstanceTab tab, string conversationId, ApprovalSnapshot approval)
     {
-        var row = new StackPanel().Spacing(4).Children(
+        var row = new StackPanel().Spacing(6).Children(
             new Label().Text("⚠ 需要审批：" + approval.Title).Bold());
+
+        // 标题只是工具名（「PowerShell」），看不出要做什么。把命中的完整命令/网址放在下面是必须的：
+        // 用户点「通过」时，判断依据全在这一段里。
+        if (!string.IsNullOrWhiteSpace(approval.Detail))
+        {
+            row.Add(new Border
+            {
+                Background = DeskTheme.SubtleFill,
+                BorderBrush = DeskTheme.CardStroke,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(6),
+                Padding = new Thickness(8, 6),
+                Child = new Label()
+                    .Text(TruncateDetail(approval.Detail))
+                    .Wrap()
+                    .Mono()
+                    .FontSize(DeskTheme.FontSizeSmall),
+            });
+        }
 
         var buttons = new StackPanel()
             .Orientation(Orientation.Horizontal)
@@ -1263,6 +1427,10 @@ public sealed class DeskWindow
         row.Add(buttons);
         return row;
     }
+
+    /// <summary>审批内容过长时截断：一条命令几千字会把按钮挤出屏幕。</summary>
+    private static string TruncateDetail(string detail) =>
+        detail.Length <= 1200 ? detail : detail[..1200] + "…（已截断）";
 
     private static string OptionLabel(OptionSnapshot option) => option.Kind switch
     {
@@ -1814,7 +1982,7 @@ public sealed class DeskWindow
             var rows = new List<string>();
             CollectRows(view.MessageList, rows);
 
-            foreach (var row in rows.Take(8)) lines.Add("  | " + Shorten(row, 60));
+            foreach (var row in rows.Take(20)) lines.Add("  | " + Shorten(row, 60));
 
             // 提问的选项是按钮：单选 3 个（A/B/C）+ 自由输入的「提交」1 个。
             var buttons = CountButtons(view.MessageList);
@@ -1823,6 +1991,131 @@ public sealed class DeskWindow
         }
 
         return string.Join(Environment.NewLine, lines);
+    }
+
+    /// <summary>
+    /// 自检用：只渲染「审批卡片」这一个控件并保存成图片。
+    ///
+    /// 不整窗截图是因为窗口里还有真实实例的数据，选中项会被刷新逻辑改来改去，
+    /// 截到的往往不是要看的那个卡片；直接渲染目标控件最可靠。
+    /// </summary>
+    public string RenderApprovalCardForCheck(int pid, string path)
+    {
+        if (!_tabByPid.TryGetValue(pid, out var tab)) return "(没有这个实例页)";
+        if (tab.Selected is null || !tab.Views.TryGetValue(tab.Selected, out var view)) return "(没有选中会话)";
+
+        // 审批卡片是「⚠ 需要审批…」打头的那一组控件。
+        var card = view.MessageList.Children
+            .OfType<StackPanel>()
+            .FirstOrDefault(panel => panel.Children.OfType<Label>().Any(
+                label => label.Text?.StartsWith("⚠ 需要审批", StringComparison.Ordinal) == true));
+
+        if (card is null) return "(界面上没找到审批卡片)";
+
+        // 该 tab 可能没被选中，控件还没走布局（Bounds 为 0），手动量一次再排一次。
+        var width = view.Scroll.Bounds.Width > 100 ? view.Scroll.Bounds.Width : 600;
+
+        card.Measure(new Size(width, double.PositiveInfinity));
+        card.Arrange(new Rect(0, 0, width, card.DesiredSize.Height));
+
+        var size = card.Bounds.Size;
+
+        if (size.Width < 1 || size.Height < 1) return $"卡片尺寸无效 {size}";
+
+        try
+        {
+            using var bitmap = new RenderTargetBitmap(
+                new PixelSize((int)Math.Ceiling(size.Width), (int)Math.Ceiling(size.Height)),
+                new Vector(96, 96));
+
+            bitmap.Render(card);
+            bitmap.Save(path, new PngBitmapEncoderOptions());
+
+            return $"ok {(int)size.Width}x{(int)size.Height} -> {path}";
+        }
+        catch (Exception error)
+        {
+            return "失败：" + error.Message;
+        }
+    }
+
+    /// <summary>自检用：把某个实例页切到前台（这样它的控件会走正常布局，截图才准确）。</summary>
+    public void SelectInstanceTabForCheck(int pid)
+    {
+        if (!_tabByPid.TryGetValue(pid, out var tab)) return;
+
+        var index = _tabs.Items.IndexOf(tab.Item);
+        if (index >= 0) _tabs.SelectedIndex = index;
+    }
+
+    /// <summary>自检用：读回当前会话的滚动位置，判断是不是贴在底部。</summary>
+    public string DescribeScrollForCheck(int pid)
+    {
+        if (!_tabByPid.TryGetValue(pid, out var tab)) return "(没有这个实例页)";
+        if (tab.Selected is null || !tab.Views.TryGetValue(tab.Selected, out var view)) return "(没有选中会话)";
+
+        var scroll = view.Scroll;
+        var max = Math.Max(0, scroll.Extent.Height - scroll.Viewport.Height);
+
+        return $"offset={scroll.Offset.Y:0} extent={scroll.Extent.Height:0} viewport={scroll.Viewport.Height:0} " +
+               $"max={max:0} atBottom={IsAtBottom(scroll)}";
+    }
+
+    /// <summary>自检用：把滚动位置设到顶部，模拟用户往回翻。</summary>
+    public void ScrollSelectedToTopForCheck(int pid)
+    {
+        if (!_tabByPid.TryGetValue(pid, out var tab)) return;
+        if (tab.Selected is null || !tab.Views.TryGetValue(tab.Selected, out var view)) return;
+
+        view.Scroll.Offset = new Vector(0, 0);
+    }
+
+    /// <summary>自检用：往某个会话追加一条消息（走真实模型路径），用于验证「来新消息是否跟到底」。</summary>
+    public void AppendFakeMessageForCheck(int pid, string conversationId, string messageId, string text)
+    {
+        var instance = new IdeInstance(pid, "pipe://check", "check", @"f:\github\aitools\check", DateTimeOffset.Now, true);
+
+        _model.UpsertMessage(instance, conversationId, messageId, "assistant", text, false);
+
+        _renderedRevision = -1;
+        SafeRefresh();
+    }
+
+    /// <summary>自检用：把当前会话滚到底部，截图才能看到最新的审批/提问卡片。</summary>
+    public void ScrollSelectedToEndForCheck(int pid)
+    {
+        if (!_tabByPid.TryGetValue(pid, out var tab)) return;
+        if (tab.Selected is null || !tab.Views.TryGetValue(tab.Selected, out var view)) return;
+
+        // 两条路径都试：ScrollToEnd 依赖内部 offset 计算，而按内容高度直接设 offset 更直接。
+        view.Scroll.ScrollToEnd();
+
+        var extent = view.Scroll.Extent.Height;
+        var viewport = view.Scroll.Viewport.Height;
+
+        if (extent > viewport) view.Scroll.Offset = new Avalonia.Vector(0, extent - viewport);
+    }
+
+    /// <summary>
+    /// 自检用：直接读回审批卡片上的文字，确认「到底要做什么」真的画到了界面上
+    /// （而不只是存在于数据里）。
+    /// </summary>
+    public string DescribeApprovalCardForCheck(int pid)
+    {
+        if (!_tabByPid.TryGetValue(pid, out var tab)) return "(没有这个实例页)";
+        if (tab.Selected is null || !tab.Views.TryGetValue(tab.Selected, out var view)) return "(没有选中会话)";
+
+        var rows = new List<string>();
+        CollectRows(view.MessageList, rows);
+
+        // 审批卡片的固定顺序：标题行、详情块、按钮行。只挑出标题与详情两行。
+        var title = rows.FirstOrDefault(r => r.StartsWith("⚠ 需要审批", StringComparison.Ordinal));
+        var index = title is null ? -1 : rows.IndexOf(title);
+        var detail = index >= 0 && index + 1 < rows.Count ? rows[index + 1] : "";
+
+        return $"title=\"{title}\"" + Environment.NewLine +
+               $"detail=\"{detail}\"" + Environment.NewLine +
+               $"detailShown={!string.IsNullOrWhiteSpace(detail)}";
     }
 
     /// <summary>自检用：是否有可用的中继登录态（不触发浏览器）。</summary>
@@ -1853,6 +2146,36 @@ public sealed class DeskWindow
             _model.UpsertMessage(instance, id, id + "-1", "user", "问题 " + id, false);
             _model.UpsertMessage(instance, id, id + "-2", "assistant", "回答 " + id, false);
         }
+
+        _renderedRevision = -1;
+        SafeRefresh();
+    }
+
+    /// <summary>自检用：注入一条待审批（带工具调用详情），验证卡片显示了「到底要做什么」。</summary>
+    public void InjectFakeApprovalForCheck(int pid, string conversationId, string requestId, string detail)
+    {
+        var instance = new IdeInstance(pid, "pipe://check", "check", @"f:\github\aitools\check", DateTimeOffset.Now, true);
+
+        // 详情走真实路径：先当作工具调用参数解析出来，再按 requestId 反查。
+        var quotedId = System.Text.Json.JsonSerializer.Serialize(requestId);
+        var quotedCommand = System.Text.Json.JsonSerializer.Serialize(detail);
+
+        var content = System.Text.Json.Nodes.JsonNode.Parse(
+            "[{\"type\":\"tool-call\",\"tool\":{\"id\":" + quotedId + ",\"name\":\"PowerShell\",\"args\":{\"command\":" + quotedCommand + "}}}]")!;
+
+        _model.UpsertMessage(
+            instance, conversationId, "approval-seed", "assistant", "",
+            false,
+            MessageParts.Parse(content),
+            MessageParts.ExtractToolDetails(content));
+
+        _model.ApplyState(instance, conversationId, "running", false,
+            [new ApprovalSnapshot(requestId, "PowerShell",
+                [
+                    new OptionSnapshot("allow_once", "允许", "allow_once"),
+                    new OptionSnapshot("reject_once", "拒绝", "reject_once")
+                ])],
+            [], null);
 
         _renderedRevision = -1;
         SafeRefresh();
@@ -2139,6 +2462,21 @@ public sealed class DeskWindow
 
         /// <summary>顶部的错误条（这一轮异常时显示原因与「去重试」提示）。</summary>
         public Border ErrorBanner { get; }
+
+        /// <summary>
+        /// 上次渲染的内容形状（行数 + 最后一行签名 + 审批/提问数）。
+        /// 只有形状变了才考虑滚到底，否则每轮定时刷新都会打断用户往回翻。
+        /// </summary>
+        public string LastShape { get; set; } = "";
+
+        /// <summary>
+        /// 是否在底部跟随最新内容。默认 true：首次打开、切到新会话都直接落在最下面。
+        /// 用户往上翻时置 false，自己滚回底部后自动恢复。
+        /// </summary>
+        public bool WantBottom { get; set; } = true;
+
+        /// <summary>正在由代码设置滚动位置；此时收到的 ScrollChanged 不算用户操作。</summary>
+        public bool ApplyingScroll { get; set; }
 
         /// <summary>
         /// 已渲染的消息行，顺序与 <see cref="MessageList"/> 里的一致。

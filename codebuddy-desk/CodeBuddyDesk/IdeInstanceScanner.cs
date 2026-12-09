@@ -54,6 +54,65 @@ public static class IdeInstanceScanner
     public static IReadOnlyList<IdeInstance> ScanAlive() =>
         [.. Scan().Where(i => i.Alive).GroupBy(i => (i.Cwd ?? "").ToLowerInvariant()).Select(g => g.First())];
 
+    /// <summary>文件多久没动过才允许删：IDE 正在写令牌时不能抢。</summary>
+    private static readonly TimeSpan PruneGrace = TimeSpan.FromMinutes(2);
+
+    /// <summary>
+    /// 删掉已退出进程留下的 <c>&lt;pid&gt;.json</c>。IDE 退出时不会自己删，而每开一个窗口就多写一份，
+    /// 目录会越积越多（几十个）。只删「进程确实已经不在，且文件两分钟没动过」的，
+    /// 正在启动、正在刷令牌的实例碰不到。
+    ///
+    /// 删掉不影响 IDE 再开同一个目录：它启动时会写自己 pid 的那份新文件（新管道名 + 新令牌），
+    /// 扫描目录就能发现，跟这些残留没有关系。
+    /// </summary>
+    /// <returns>删掉的文件数。</returns>
+    public static int PruneDead()
+    {
+        if (!Directory.Exists(RootDirectory)) return 0;
+
+        var removed = 0;
+        var now = DateTime.UtcNow;
+
+        foreach (var file in Directory.EnumerateFiles(RootDirectory, "*.json"))
+        {
+            try
+            {
+                if (now - File.GetLastWriteTimeUtc(file) < PruneGrace) continue;
+
+                var pid = ReadPid(file);
+
+                // pid 读不出来（半截文件、历史脏数据）也按已死处理。
+                if (pid > 0 && IsAlive(pid)) continue;
+
+                File.Delete(file);
+                removed++;
+            }
+            catch (Exception)
+            {
+                // 被占用或没权限：下次再清，不影响别的实例。
+            }
+        }
+
+        return removed;
+    }
+
+    private static int ReadPid(string file)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(File.ReadAllText(file));
+            var root = document.RootElement;
+
+            if (root.TryGetProperty("pid", out var node) && node.TryGetInt32(out var pid) && pid > 0) return pid;
+        }
+        catch (Exception)
+        {
+            // 内容读不出来就退回文件名。
+        }
+
+        return int.TryParse(Path.GetFileNameWithoutExtension(file), out var fromName) ? fromName : 0;
+    }
+
     public static bool IsAlive(int pid)
     {
         if (pid <= 0) return false;

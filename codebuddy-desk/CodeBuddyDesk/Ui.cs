@@ -49,6 +49,9 @@ internal static class DeskTheme
     /// </summary>
     public static IBrush WindowBackground => Resource("ApplicationPageBackgroundThemeBrush", "#F3F3F3");
 
+    /// <summary>等宽字体：命令/网址用，字形不易混淆（l / 1 / I、O / 0）。</summary>
+    public static FontFamily MonoFont => new("Consolas, Cascadia Mono, Menlo, DejaVu Sans Mono, monospace");
+
     private static IBrush Resource(string key, string fallback)
     {
         try
@@ -113,6 +116,16 @@ internal static class Ui
     public static TextBlock Muted(this TextBlock label)
     {
         label.Foreground = DeskTheme.TextSecondary;
+        return label;
+    }
+
+    /// <summary>
+    /// 等宽字体。命令、网址、代码要能一眼分清字符（l / 1 / I、O / 0），
+    /// 审批时更难容忍看错一个字符。
+    /// </summary>
+    public static TextBlock Mono(this TextBlock label)
+    {
+        label.FontFamily = DeskTheme.MonoFont;
         return label;
     }
 

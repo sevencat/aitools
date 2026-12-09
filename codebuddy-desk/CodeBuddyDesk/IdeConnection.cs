@@ -35,7 +35,26 @@ public sealed class IdeConnection : IAsyncDisposable
     /// <summary>上一次拉到的会话数；只在变化时记日志，避免每轮刷新都刷屏。</summary>
     private int _lastListedCount = -1;
 
+    /// <summary>上一次记录过的待审批 requestId 集合，用来避免每轮 state 更新都写日志。</summary>
+    private string? _lastPendingKey;
+
     private int _refreshCount;
+
+    /// <summary>
+    /// 连续「没反应」的次数：连接失败、或已连上但会话列表反复超时。
+    /// 成功一次就清零，所以偶发的重写文件、短暂繁忙都不会被误判。
+    /// </summary>
+    private int _stalls;
+
+    /// <summary>
+    /// 连续失败到这个数就判定实例已经死了，主动关掉，不再每 3 秒白试一次。
+    /// 已连上的实例一轮约 13 秒（5 秒间隔 + 8 秒超时），5 次约一分钟；
+    /// 连不上的一轮 3 秒再加重试等待，5 次也在半分钟左右——正常 IDE 不该卡这么久。
+    /// </summary>
+    private const int StallLimit = 5;
+
+    /// <summary>实例是刚写出来的（IDE 正在启动）时先不判死，避免把慢启动的窗口当成僵尸。</summary>
+    private static readonly TimeSpan FreshGrace = TimeSpan.FromMinutes(2);
 
     public IdeConnection(IdeInstance instance, DeskModel model)
     {
@@ -48,12 +67,52 @@ public sealed class IdeConnection : IAsyncDisposable
     public bool IsConnected { get; private set; }
 
     /// <summary>
+    /// 已经判定为没反应、不会再重连。界面据此把标签页彻底清掉——
+    /// 留着只会是一个永远「未连接」的空页，用户点进去什么都没有。
+    /// </summary>
+    public bool IsUnresponsive { get; private set; }
+
+    /// <summary>自检用：当前连续失败次数。</summary>
+    public int StallCount => Volatile.Read(ref _stalls);
+
+    /// <summary>
     /// 成功拉过几次会话列表。自检用来确认「定期刷新确实在跑」——
     /// 正常运行时只有数量变化才写日志，所以光看日志证明不了循环活着。
     /// </summary>
     public int ConversationRefreshCount => Volatile.Read(ref _refreshCount);
 
     public void Start() => _loop ??= Task.Run(() => RunAsync(_stop.Token));
+
+    /// <summary>收到有效回应（握手成功、列表拉回来）就说明实例还活着，失败计数清零。</summary>
+    private void NoteAlive() => Interlocked.Exchange(ref _stalls, 0);
+
+    /// <summary>
+    /// 记一次「没反应」。连续到 <see cref="StallLimit"/> 就判定实例已经死了：
+    /// 标记 <see cref="IsUnresponsive"/> 并取消整条连接，界面下一轮扫描会连标签一起清掉。
+    ///
+    /// 之所以要这条：进程活着但管道早就僵了（IDE 卡死、令牌失效后一直连不上）的实例，
+    /// 否则会永远挂在界面上显示「未连接」，每 3 秒还白试一次重连。
+    /// </summary>
+    /// <returns>true 表示已经放弃，调用方应结束循环。</returns>
+    private bool NoteStall(string reason)
+    {
+        // 实例文件刚写出来说明 IDE 可能正在启动，先给它两分钟，别把慢启动的窗口判死。
+        if (DateTimeOffset.Now - _instance.UpdatedAt < FreshGrace) return false;
+
+        var count = Interlocked.Increment(ref _stalls);
+        if (count < StallLimit) return false;
+
+        IsUnresponsive = true;
+        IsConnected = false;
+        _model.MarkConnected(_instance, false, $"长时间无响应（{reason} ×{count}），已关闭");
+
+        AppLog.Info("give-up", $"实例长时间无响应，主动关闭 pid={_instance.Pid} 连续失败={count} 原因={reason} cwd={_instance.Cwd}");
+
+        // 取消整条连接：读循环会跟着退出，不会留下一个还在等回包的僵尸。
+        try { _stop.Cancel(); } catch (ObjectDisposedException) { }
+
+        return true;
+    }
 
     // ------------------------------------------------------------------ 生命周期
 
@@ -78,6 +137,9 @@ public sealed class IdeConnection : IAsyncDisposable
 
                 // 断线是常态（IDE 关了、重启了），记 info 级别即可；但要有痕迹，否则排查时一片空白。
                 AppLog.Error($"ide-connect[{_instance.Pid}]", error, $"cwd={_instance.Cwd}");
+
+                // 一直连不上就别再每 3 秒试一次了，交给界面把标签页清掉。
+                if (NoteStall("连接失败")) return;
             }
             finally
             {
@@ -134,6 +196,7 @@ public sealed class IdeConnection : IAsyncDisposable
         }
 
         IsConnected = true;
+        NoteAlive();
         _model.MarkConnected(_instance, true);
 
         // 先拿一次会话列表，把已有的都订阅上。
@@ -182,6 +245,9 @@ public sealed class IdeConnection : IAsyncDisposable
             try
             {
                 await RefreshConversationsAsync(cancellationToken).ConfigureAwait(false);
+
+                // 列表能拉回来，说明 IDE 那边确实还在干活。
+                NoteAlive();
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -191,6 +257,9 @@ public sealed class IdeConnection : IAsyncDisposable
             {
                 // 单次刷新失败不该结束循环：连接可能只是短暂繁忙。
                 AppLog.Error($"conv-refresh[{_instance.Pid}]", error);
+
+                // 但连续失败就是管道还在、IDE 已经不理人了：关掉重连也是白搭，直接放弃。
+                if (NoteStall("会话列表刷新失败")) return;
             }
         }
     }
@@ -543,9 +612,17 @@ public sealed class IdeConnection : IAsyncDisposable
         MessageLog.Write(_instance.Pid, conversationId, id, role, message["content"], parts, streaming);
 
         // 正文用摊平文本保存（dump/自检用），界面按 parts 渲染。
-        _model.UpsertMessage(_instance, conversationId, id, role, MessageParts.Flatten(parts), streaming, parts);
+        // 同时把工具调用的完整参数存起来，审批卡片靠它显示「要跑什么命令 / 访问什么网址」。
+        _model.UpsertMessage(
+            _instance,
+            conversationId,
+            id,
+            role,
+            MessageParts.Flatten(parts),
+            streaming,
+            parts,
+            MessageParts.ExtractToolDetails(message["content"]));
     }
-
 
     private void ApplyState(string conversationId, JsonObject state)
     {
@@ -582,6 +659,30 @@ public sealed class IdeConnection : IAsyncDisposable
 
                 pending.Add(new ApprovalSnapshot(requestId, title, options));
             }
+        }
+
+        // 审批卡片只带工具名，判断依据要从消息流里按 id 反查。
+        // 这里记一行「关联是否命中」——万一 IDE 的 requestId 与 tool.id 不同名，
+        // 看日志立刻就能发现，而不用等到界面显示空了才去猜。
+        // 只在待审批集合变化时记，否则每轮 state 更新都会刷一行。
+        if (pending.Count > 0)
+        {
+            var ids = string.Join(",", pending.Select(p => p.RequestId));
+
+            if (ids != _lastPendingKey)
+            {
+                _lastPendingKey = ids;
+
+                var known = _model.Instance(_instance).Conversations.TryGetValue(conversationId, out var convState)
+                    ? convState.ToolDetails.Count
+                    : 0;
+
+                AppLog.Info("permission", $"conv={conversationId} 待审批={pending.Count} 可关联的工具调用={known} requestIds={ids}");
+            }
+        }
+        else
+        {
+            _lastPendingKey = null;
         }
 
         _model.ApplyState(_instance, conversationId, activity, inflight, pending, ParseQuestions(state), ParseError(state["error"]));
