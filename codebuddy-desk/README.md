@@ -152,15 +152,19 @@ CodeBuddy IDE 窗口 C ─┘                                      └─ Octopu
 }
 ```
 
-## 空闲时自动继续（bd ready 有任务就催一句）
+## 空闲时自动继续（bds ready 有任务就催一句）
 
 **默认关闭**，在「更多」里打开（`settings.json` 的 `autoContinue`）。
 
-打开后每 5 秒评估一次：某个实例的当前会话空闲了、而它工作目录里的 `bd ready` 还有任务，
+打开后每 5 秒评估一次：某个实例的当前会话空闲了、而它工作目录里的 `bds ready` 还有任务，
 就替用户发一句「继续 …」。发送走的就是「发送」按钮那条 `prompt/submit`，没有第二条通道。
 
-**前提**：实例的工作目录下必须有 `.beads`。`bd` 是**按工作区**的 —— 同一个命令在不同 cwd 看到的
-是完全不同的库，所以驱动只能对着 `instance.Cwd` 跑，不能对着 Desk 自己的目录跑。
+**命令是 `bds`**（BeadSharp，`bd 1.3 compatible`），不再调用旧的 `bd`，也不做回退 —— 本机 PATH 里
+只有 `bds`。
+
+**前提**：实例的工作目录下必须有 `.bdsharp`（`bds init` 生成）。`bds` 是**按工作区**的 —— 同一个命令
+在不同 cwd 看到的是完全不同的库，所以驱动只能对着 `instance.Cwd` 跑，不能对着 Desk 自己的目录跑。
+顺带一个好处：`bds` 会往父目录找 `.bdsharp`，所以实例停在子目录里也能读到上层工作区的任务。
 
 判定条件（全部满足才发）：
 
@@ -170,7 +174,7 @@ CodeBuddy IDE 窗口 C ─┘                                      └─ Octopu
 | 没有待审批 | 有审批时发指令只会被卡住 |
 | 最后一条不是用户消息 | 否则说明上一句还没被回答，再发只会堆积 |
 | 连续空闲 ≥ 20 秒 | 避开两次回复之间的间隙 |
-| `bd ready` 非空 | 且能解析出 JSON 数组 |
+| `bds ready` 非空 | 且能解析出 `{"issues":[…]}` |
 
 四道保护（自动驱动编码 agent 是会烧 token、也可能改错文件的，这些不是可选）：
 
@@ -178,20 +182,22 @@ CodeBuddy IDE 窗口 C ─┘                                      └─ Octopu
 | --- | --- |
 | 冷却 | 两次催促至少间隔 45 秒 |
 | 每小时上限 | 最多 10 次，到点停止 |
-| 同批任务重复保护 | 同一批 ready 任务催 3 次、agent 仍回到空闲且任务没变 → 停止，等 `bd ready` 变化 |
+| 同批任务重复保护 | 同一批 ready 任务催 3 次、agent 仍回到空闲且任务没变 → 停止，等 `bds ready` 变化 |
 | 重入保护 | 上一轮还没返回（发指令最长 15 秒）时不再进入，避免重复发送 |
 
-读 `bd` 的几个现实坑（都在 `BeadsReady` 里处理了）：
+读 `bds` 的几个现实坑（都在 `BeadsReady` 里处理了）：
 
-- 数据库不可达时 `bd ready --json` **stdout 仍输出 `[]`、但退出码非 0** → 判断只看解析出的数组内容，
-  不看退出码；仅有空结果且退出码非 0 时把 stderr 的原因带到界面（「bd：Dolt server unreachable…」）；
-- deprecation 警告走 stderr，不能混进 JSON 解析；
+- **输出是对象不是数组**：`bds ready --json` 给 `{"issues":[…]}`，而老 `bd` 是裸数组 —— 两种都解析，
+  否则换 CLI 之后自动继续会静默失效（一条都读不出来，界面还一片安静）；
+- 工作区没初始化时 **stdout 为空、原因只在 stderr**（`not a BeadSharp workspace … run 'bds init'`），
+  把这行带到界面（「bds：…」），不要当成「没有任务」；
+- 退出码非 0 且结果为空时，同样把 stderr 的原因带出来；
 - 命令 10 秒超时并杀进程树，避免把界面刷新拖死；
 - 结果缓存 12 秒，不会每 5 秒起一个进程；
-- 解析失败 / 目录不存在 / PATH 里没有 `bd` → 一律返回空并记原因，**绝不因为读不出来就去催 agent**。
+- 解析失败 / 目录不存在 / PATH 里没有 `bds` → 一律返回空并记原因，**绝不因为读不出来就去催 agent**。
 
 一个反直觉的实现细节：agent 从空闲变成工作中时**不能**清零「同批已催次数」。否则
-「催一次 → 干一下 → 又空闲 → 再催」会永远循环，重复保护形同不存在。只有 `bd ready` 的内容变了
+「催一次 → 干一下 → 又空闲 → 再催」会永远循环，重复保护形同不存在。只有 `bds ready` 的内容变了
 （signature 变化）才重置计数；人手动点「发送」也会重置（`Forget`）。
 
 ## 提问卡片（IDE 里「选 A/B/C」那种）
@@ -811,8 +817,8 @@ $env:CBD_HEALTHY_SECONDS='3'; .\bin\Debug\net11.0\CodeBuddyDesk.exe --healthyres
 # 会话标签页自检：注入 3 个会话的假实例，确认多 tab、切换、分隔线
 .\bin\Debug\net11.0\CodeBuddyDesk.exe --tabcheck
 
-# bd 读取自检：有任务 / 空库 / 库不可达 / 没有 .beads / 目录不存在，五种都不许抛异常
-.\bin\Debug\net11.0\CodeBuddyDesk.exe --bdcheck
+# bds 读取自检：临时建一个工作区（有任务 / 空库）+ 未初始化 / 目录不存在，四种都不许抛异常
+.\bin\Debug\net11.0\CodeBuddyDesk.exe --bdscheck
 
 # 自动继续逻辑自检：空闲门槛、冷却、配额、同批任务重复保护、设置往返（不发真实消息）
 .\bin\Debug\net11.0\CodeBuddyDesk.exe --autocontinuecheck
@@ -898,7 +904,7 @@ dotnet run --project octopus-proxy\ProxyProbe -- "octopus://pair?v=1&id=…&fp=�
 | 会话多 tab | ✅ `--tabcheck` 注入 3 个会话：`convTabs=3`、标题各自独立、切到第 2 个后内容随之改变 |
 | 段间分隔 | ✅ 2 条消息 → `separators=1`；真实会话 32 条消息 → 31 条分隔线 |
 | 自检弹窗不自动关 | ✅ `--qrcheck --hold` 10 秒后进程仍在、`[dialog]` 日志完整；不加 `--hold` 则正常退出 |
-| bd 读取 | ✅ 5 种目录（有任务/空/库不可达/无 .beads/不存在）全部零异常；`seq\server` 正确读出 `P4 server-p9c` |
+| bds 读取 | ✅ `--bdscheck` 四种场景零异常：临时工作区读出 2 条（含优先级排序）、空工作区 0 条无错、未初始化带 `not a BeadSharp workspace`、目录不存在 |
 | 自动继续 | ✅ 11 项逻辑断言全过：空闲门槛、冷却 45s、同批 3 次即停、任务变化后恢复、用户消息未答复不催、每小时上限 |
 | 自动继续默认关 | ✅ `defaultOff=True`、`persistedOn/Off` 往返正确；界面 `autoLine=自动继续：关` |
 | 提问卡片 | ✅ 真实形状解析出 3 问（单选/多选/自由输入）；id 缺失补 `q-0`、非字符串 option 被丢弃；答案 `{"q1":"方案 B：加开关"}` 中文不转义 |

@@ -409,33 +409,63 @@ if (args.Contains("--errorcheck"))
         return;
     }
 
-if (args.Contains("--bdcheck"))
+if (args.Contains("--bdscheck") || args.Contains("--bdcheck"))
 {
-    // 自检：在不同工作目录下读 bd ready，确认「读不出来」时安静返回空、绝不抛异常。
-    var log = Path.Combine(AppPaths.StateDirectory, "bdcheck.log");
+    // 自检：临时造一个真有任务的 bds 工作区，确认 {"issues":[…]} 能读出来；
+    // 再拿「空工作区 / 没初始化 / 目录不存在」确认读不出来时安静返回空、绝不抛异常。
+    var log = Path.Combine(AppPaths.StateDirectory, "bdscheck.log");
     var lines = new List<string>();
+    var sandbox = Path.Combine(Path.GetTempPath(), "cbd-bdscheck-" + Guid.NewGuid().ToString("N")[..6]);
+    var emptyDir = sandbox + "-empty";
 
-    var probes = new[]
+    try
     {
-        @"F:\code\seq\server",      // 有 issue
-        @"F:\code\Bd.Ui",           // 空
-        @"F:\code\FHeroes2Sharp",   // dolt 服务不可达（stdout 仍是 []，退出码非 0）
-        @"F:\github\aitools",       // 没有 .beads
-        @"F:\nonexistent\dir"       // 目录不存在
-    };
+        Directory.CreateDirectory(sandbox);
 
-    foreach (var probe in probes)
-    {
+        lines.Add("init=" + RunBds(sandbox, "init"));
+        lines.Add("create=" + RunBds(sandbox, "create", "自检任务 A", "-p", "1"));
+        lines.Add("create=" + RunBds(sandbox, "create", "自检任务 B", "-p", "3"));
+
         BeadsReady.ClearCache();
-        var issues = BeadsReady.Query(probe, out var error);
+        var ready = BeadsReady.Query(sandbox, out var readyError);
+        lines.Add($"有任务 => count={ready.Count} error={(readyError is null ? "(none)" : readyError)}（应 2）");
 
-        lines.Add($"{probe} => count={issues.Count} error={(error is null ? "(none)" : error)}");
+        foreach (var issue in ready) lines.Add("    " + issue.Label);
 
-        foreach (var issue in issues.Take(3)) lines.Add("    " + issue.Label);
+        // 空工作区：bds 给 {"issues":[]}、退出码 0，应该一条不报错地返回空。
+        Directory.CreateDirectory(emptyDir);
+        lines.Add("init=" + RunBds(emptyDir, "init"));
+
+        BeadsReady.ClearCache();
+        var none = BeadsReady.Query(emptyDir, out var noneError);
+        lines.Add($"空工作区 => count={none.Count} error={(noneError is null ? "(none)" : noneError)}（应 0 且无错）");
+
+        // 没有 .bdsharp 的普通目录：stdout 为空、原因只在 stderr。
+        // 必须放在沙箱外面——bds 会往父目录找 .bdsharp，放在沙箱里会读到上面那个库。
+        var plain = sandbox + "-plain";
+        Directory.CreateDirectory(plain);
+
+        BeadsReady.ClearCache();
+        var notWorkspace = BeadsReady.Query(plain, out var workspaceError);
+        lines.Add($"未初始化 => count={notWorkspace.Count} error={(workspaceError is null ? "(none)" : workspaceError)}（应 0 且提到 not a BeadSharp workspace）");
+
+        BeadsReady.ClearCache();
+        var missing = BeadsReady.Query(@"F:\nonexistent\dir", out var missingError);
+        lines.Add($"不存在 => count={missing.Count} error={missingError}（应 0 / 工作目录不存在）");
+
+        lines.Add("");
+        lines.Add("neverThrew=true（走到这里就说明上面几种都没让程序崩）");
     }
-
-    lines.Add("");
-    lines.Add("neverThrew=true（走到这里就说明上面五个目录都没让程序崩）");
+    catch (Exception error)
+    {
+        lines.Add("[error] " + error);
+    }
+    finally
+    {
+        try { Directory.Delete(sandbox, true); } catch (Exception) { }
+        try { Directory.Delete(emptyDir, true); } catch (Exception) { }
+        try { Directory.Delete(sandbox + "-plain", true); } catch (Exception) { }
+    }
 
     File.WriteAllText(log, string.Join(Environment.NewLine, lines));
     return;
@@ -1604,4 +1634,46 @@ static async Task ProbeAsync()
     var target = Path.Combine(AppPaths.StateDirectory, "probe.log");
     await File.WriteAllTextAsync(target, log.ToString());
     Console.WriteLine(target);
+}
+
+// 自检里跑 bds 子命令（init/create），只用于临时沙箱；输出压成一行便于比对。
+static string RunBds(string directory, params string[] arguments)
+{
+    try
+    {
+        var start = new System.Diagnostics.ProcessStartInfo
+        {
+            FileName = "bds",
+            WorkingDirectory = directory,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            StandardOutputEncoding = System.Text.Encoding.UTF8,
+            StandardErrorEncoding = System.Text.Encoding.UTF8
+        };
+
+        foreach (var argument in arguments) start.ArgumentList.Add(argument);
+
+        using var process = System.Diagnostics.Process.Start(start);
+        if (process is null) return "(启动失败)";
+
+        var output = process.StandardOutput.ReadToEndAsync();
+        var error = process.StandardError.ReadToEndAsync();
+
+        if (!process.WaitForExit(15000))
+        {
+            try { process.Kill(entireProcessTree: true); } catch (Exception) { }
+            return "(超时)";
+        }
+
+        var text = (output.GetAwaiter().GetResult() + " " + error.GetAwaiter().GetResult()).Trim();
+        text = string.Join(' ', text.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries).Select(s => s.Trim()));
+
+        return text.Length <= 120 ? $"[{process.ExitCode}] {text}" : $"[{process.ExitCode}] {text[..120]}…";
+    }
+    catch (Exception error)
+    {
+        return "(异常) " + error.Message;
+    }
 }

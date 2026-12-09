@@ -400,7 +400,7 @@ public sealed class DeskWindow
                                 SafeRefresh();
                             })),
                 new Label().Text("自动连中继只在已登录或配置了访问密钥时生效，不会弹登录框。"),
-                new Label().Text("空闲时自动继续（bd ready 有任务就发「继续」）").Bold(),
+                new Label().Text("空闲时自动继续（bds ready 有任务就发「继续」）").Bold(),
                 new StackPanel()
                     .Orientation(Orientation.Horizontal)
                     .Spacing(6)
@@ -410,12 +410,12 @@ public sealed class DeskWindow
                             {
                                 _settings.SetAutoContinue(!_settings.AutoContinue);
                                 _nameHint.Text(_settings.AutoContinue
-                                    ? "已开启：会话空闲 20 秒且 bd ready 有任务时会自动继续（每小时最多 10 次）"
+                                    ? "已开启：会话空闲 20 秒且 bds ready 有任务时会自动继续（每小时最多 10 次）"
                                     : "已关闭：不会自动给 agent 发指令");
                                 dialog.Close();
                                 SafeRefresh();
                             })),
-                new Label().Text("同一批任务催 3 次仍无进展会自动停下，等 bd ready 变化。"),
+                new Label().Text("同一批任务催 3 次仍无进展会自动停下，等 bds ready 变化。"),
                 new Label().Text(AppPaths.Description));
 
         dialog.Content(new ScrollViewer().Content(panel));
@@ -469,7 +469,7 @@ public sealed class DeskWindow
             }));
         scanTimer.Start();
 
-        // 每 5 秒评估一次「空闲且 bd ready 有任务」；bd 本身有缓存，不会每 5 秒起进程。
+        // 每 5 秒评估一次「空闲且 bds ready 有任务」；bds 本身有缓存，不会每 5 秒起进程。
         var autoTimer = new DispatcherTimer().IntervalMs(5000).OnTick(() => AppLog.Run("auto-continue", AutoContinueTickAsync));
         autoTimer.Start();
 
@@ -477,7 +477,7 @@ public sealed class DeskWindow
     }
 
     /// <summary>
-    /// 自动继续：某个实例的当前会话空闲下来、且它的工作目录里 <c>bd ready</c> 还有任务，
+    /// 自动继续：某个实例的当前会话空闲下来、且它的工作目录里 <c>bds ready</c> 还有任务，
     /// 就替用户发一句「继续」。是否真的发由 <see cref="AutoContinueEngine"/> 判断（冷却/配额/重复保护）。
     /// </summary>
     private async Task AutoContinueTickAsync()
@@ -520,11 +520,11 @@ public sealed class DeskWindow
 
             var idle = !conversation.HasInflight && !conversation.Waiting;
 
-            // 没空闲就别去起 bd 进程，省得白跑。
+            // 没空闲就别去起 bds 进程，省得白跑。
             IReadOnlyList<BeadsIssue> ready = [];
-            string? bdError = null;
+            string? readyError = null;
 
-            if (idle) ready = BeadsReady.Query(instance.Cwd, out bdError);
+            if (idle) ready = BeadsReady.Query(instance.Cwd, out readyError);
 
             var lastRole = conversation.Messages.Count > 0 ? conversation.Messages[^1].Role : null;
 
@@ -545,7 +545,7 @@ public sealed class DeskWindow
                 SafeRefresh();
             }
 
-            var suffix = bdError is null ? "" : $"（bd：{Shorten(bdError, 40)}）";
+            var suffix = readyError is null ? "" : $"（bds：{Shorten(readyError, 40)}）";
             notes.Add(Shorten($"{instance.Label} {decision.Reason}{suffix}", 60));
         }
 

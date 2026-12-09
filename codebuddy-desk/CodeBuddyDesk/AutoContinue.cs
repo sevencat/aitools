@@ -70,7 +70,7 @@ public sealed class AutoContinueEngine
                 state.IdleSince = null;
 
                 // 注意：这里**不能**把 Repeats 清零。否则「催一次 → agent 干一下 → 又空闲 → 再催」
-                // 会永远持续下去，同批任务的重复保护形同不存在。只有 bd ready 变了才应该重置计数。
+                // 会永远持续下去，同批任务的重复保护形同不存在。只有 bds ready 变了才应该重置计数。
                 return Remember(AutoContinueDecision.Skip("agent 正在工作"));
             }
 
@@ -89,7 +89,7 @@ public sealed class AutoContinueEngine
 
             if (ready.Count == 0)
             {
-                return Remember(AutoContinueDecision.Skip("bd ready 里没有可做的任务"));
+                return Remember(AutoContinueDecision.Skip("bds ready 里没有可做的任务"));
             }
 
             if (now - _lastDispatchAt < MinGap)
@@ -113,10 +113,10 @@ public sealed class AutoContinueEngine
             if (signature == state.LastSignature && state.Repeats >= MaxRepeatsSameSignature)
             {
                 return Remember(AutoContinueDecision.Skip(
-                    $"同一批任务已催 {state.Repeats} 次仍无进展，暂停（等 bd ready 变化）"));
+                    $"同一批任务已催 {state.Repeats} 次仍无进展，暂停（等 bds ready 变化）"));
             }
 
-            return Remember(new AutoContinueDecision(true, $"bd ready 有 {ready.Count} 个任务", BuildPrompt(ready)));
+            return Remember(new AutoContinueDecision(true, $"bds ready 有 {ready.Count} 个任务", BuildPrompt(ready)));
         }
     }
 
@@ -149,7 +149,7 @@ public sealed class AutoContinueEngine
         }
     }
 
-    /// <summary>新的一批任务出现了（bd ready 变了），清掉重复计数，允许再催。</summary>
+    /// <summary>新的一批任务出现了（bds ready 变了），清掉重复计数，允许再催。</summary>
     public void Forget(int pid, string conversationId)
     {
         lock (_gate)
@@ -185,14 +185,14 @@ public sealed class AutoContinueEngine
     private static string BuildPrompt(IReadOnlyList<BeadsIssue> ready)
     {
         var builder = new StringBuilder();
-        builder.Append("继续：bd ready 里还有 ").Append(ready.Count).Append(" 个可认领的任务");
+        builder.Append("继续：bds ready 里还有 ").Append(ready.Count).Append(" 个可认领的任务");
 
         var shown = ready.Take(3).Select(i => $"{i.Id}（{Trim(i.Title, 34)}）").ToList();
         builder.Append("：").Append(string.Join("；", shown));
 
         if (ready.Count > shown.Count) builder.Append(" 等");
 
-        builder.Append("。按项目规则挑最高优先级的认领并推进；完成后用 bd close 关掉，再检查 bd ready。");
+        builder.Append("。按项目规则挑最高优先级的认领并推进；完成后用 bds close 关掉，再检查 bds ready。");
 
         return builder.ToString();
     }

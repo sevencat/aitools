@@ -51,7 +51,7 @@ public sealed class DeskSettings
     public bool AutoStart { get; private set; } = true;
 
     /// <summary>
-    /// 空闲时自动继续：agent 空闲而 <c>bd ready</c> 还有任务时，自动发一句「继续」。
+    /// 空闲时自动继续：agent 空闲而 <c>bds ready</c> 还有任务时，自动发一句「继续」。
     /// 缺省**关**——自动给编码 agent 下指令会烧 token、也可能改错东西，必须由人显式打开。
     /// </summary>
     public bool AutoContinue { get; private set; }

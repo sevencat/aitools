@@ -4,7 +4,7 @@ using System.Text.Json;
 
 namespace CodeBuddyDesk;
 
-/// <summary>`bd ready` 里的一条可认领任务。</summary>
+/// <summary>`bds ready` 里的一条可认领任务。</summary>
 public sealed record BeadsIssue(string Id, string Title, int Priority)
 {
     /// <summary>给界面/日志用的一行描述。</summary>
@@ -12,14 +12,16 @@ public sealed record BeadsIssue(string Id, string Title, int Priority)
 }
 
 /// <summary>
-/// 在指定工作目录里跑 <c>bd ready --json</c>，把待办任务读出来。
+/// 在指定工作目录里跑 <c>bds ready --json</c>，把待办任务读出来。
 ///
+/// 这里的 CLI 是 BeadSharp 的 <c>bds</c>（bd 1.3 兼容），只认它、不回退 bd。
 /// 几个必须处理好的现实问题：
 ///   <list type="bullet">
-///     <item>beads 是**按工作区**的：同一个 `bd` 在不同 cwd 下看到的是不同库，所以必须用实例的 cwd；</item>
-///     <item>数据库不可达时 <c>bd</c> 仍会把 <c>[]</c> 写到 stdout、但退出码非 0 ——
-///           所以判断依据只看解析出来的数组内容，不看退出码；</item>
-///     <item><c>bd</c> 会把 deprecation 警告写到 stderr，不能混进 JSON 解析；</item>
+///     <item>beads 是**按工作区**的：同一个 `bds` 在不同 cwd 下看到的是不同库（靠 `.bdsharp` 目录定位），
+///           所以必须用实例的 cwd；</item>
+///     <item><c>bds</c> 的输出是<b>对象</b> <c>{"issues":[…]}</c>，而老 <c>bd</c> 是裸数组 ——
+///           两种都认，否则换 CLI 之后自动继续会静默失效；</item>
+///     <item>工作区没初始化时 stdout 为空、错误只在 stderr，必须把这行原因带到界面；</item>
 ///     <item>命令很慢或卡住时必须有超时，否则会把界面刷新拖死。</item>
 ///   </list>
 /// </summary>
@@ -75,7 +77,7 @@ public static class BeadsReady
         {
             var start = new ProcessStartInfo
             {
-                FileName = "bd",
+                FileName = "bds",
                 WorkingDirectory = workingDirectory,
                 UseShellExecute = false,
                 CreateNoWindow = true,
@@ -92,7 +94,7 @@ public static class BeadsReady
 
             if (process is null)
             {
-                error = "无法启动 bd";
+                error = "无法启动 bds";
                 return [];
             }
 
@@ -103,7 +105,7 @@ public static class BeadsReady
             if (!process.WaitForExit((int)Timeout.TotalMilliseconds))
             {
                 try { process.Kill(entireProcessTree: true); } catch (Exception) { }
-                error = "bd ready 超时";
+                error = "bds ready 超时";
                 return [];
             }
 
@@ -111,24 +113,34 @@ public static class BeadsReady
             var noise = stderr.GetAwaiter().GetResult().Trim();
             var exitCode = process.ExitCode;
 
-            // 只认 JSON 数组：解析不出来就当作「没有任务」，绝不因为输出异常就去催 agent。
+            // 只认 JSON：解析不出来就当作「没有任务」，绝不因为输出异常就去催 agent。
             if (json.Length == 0)
             {
-                error = noise.Length > 0 ? Shorten(noise) : "bd 没有输出";
+                error = noise.Length > 0 ? Shorten(noise) : "bds 没有输出";
                 return [];
             }
 
             using var document = JsonDocument.Parse(json);
 
-            if (document.RootElement.ValueKind != JsonValueKind.Array)
+            // bds 给 {"issues":[…]}，老 bd 给裸数组，两种都吃。
+            var root = document.RootElement;
+            var list = root.ValueKind == JsonValueKind.Array
+                ? root
+                : root.ValueKind == JsonValueKind.Object
+                  && root.TryGetProperty("issues", out var nested)
+                  && nested.ValueKind == JsonValueKind.Array
+                    ? nested
+                    : default;
+
+            if (list.ValueKind != JsonValueKind.Array)
             {
-                error = "bd ready 的输出不是数组";
+                error = "bds ready 的输出格式不认识";
                 return [];
             }
 
             var issues = new List<BeadsIssue>();
 
-            foreach (var element in document.RootElement.EnumerateArray())
+            foreach (var element in list.EnumerateArray())
             {
                 if (element.ValueKind != JsonValueKind.Object) continue;
 
@@ -141,11 +153,11 @@ public static class BeadsReady
                 issues.Add(new BeadsIssue(id, title.Replace('\n', ' ').Trim(), priority));
             }
 
-            // bd ready 本来就按优先级排好序，这里再稳一次，防止版本差异。
+            // bds ready 本来就按优先级排好序，这里再稳一次，防止版本差异。
             var ordered = issues.OrderBy(i => i.Priority).ToList();
 
-            // 空结果但退出码非 0：多半是库连不上（dolt 服务不可达等）。
-            // 决策上依然是「没有任务」，但要把原因带给界面，否则用户只会看到一片安静。
+            // 空结果但退出码非 0：库有问题。决策上依然是「没有任务」，但要把原因带给界面，
+            // 否则用户只会看到一片安静。
             if (ordered.Count == 0 && exitCode != 0 && noise.Length > 0)
             {
                 error = Shorten(noise);
@@ -155,12 +167,12 @@ public static class BeadsReady
         }
         catch (JsonException error1)
         {
-            error = "解析 bd 输出失败：" + Shorten(error1.Message);
+            error = "解析 bds 输出失败：" + Shorten(error1.Message);
             return [];
         }
         catch (Exception error2)
         {
-            // 常见于 PATH 里没有 bd（Win32Exception: 系统找不到指定的文件）。
+            // 常见于 PATH 里没有 bds（Win32Exception: 系统找不到指定的文件）。
             error = Shorten(error2.Message);
             return [];
         }
