@@ -14,6 +14,15 @@ public sealed record MessagePart(string Kind, string Text)
     public const string KindError = "error";
 
     /// <summary>
+    /// 思考正文（深色小字，默认折叠）。
+    ///
+    /// 与 <see cref="KindThinking"/> 的区别：后者只是「深度思考」四个字的占位标签，
+    /// 以前为了不让长思考把正文挤出屏幕，直接把 IDE 传来的 reasoning 全文丢掉了 ——
+    /// 结果桌面端和手机端都看不到思考内容。现在改成保留正文、由界面决定怎么显示。
+    /// </summary>
+    public const string KindReasoning = "reasoning";
+
+    /// <summary>
     /// 工具调用的 id（仅 <see cref="KindTool"/> 有值）。
     /// 审批卡片的 <c>requestId</c> 就是这个字段，靠它才能把「待审批 PowerShell」和真正要跑的命令对上。
     /// </summary>
@@ -29,7 +38,7 @@ public sealed record MessagePart(string Kind, string Text)
 /// 现在的规则：
 ///   <list type="bullet">
 ///     <item>正文（text）原样保留；</item>
-///     <item>思考（reasoning）只留一行「深度思考」，不展开正文；</item>
+///     <item>思考（reasoning）保留正文，标成 <see cref="MessagePart.KindReasoning"/>，由界面折叠显示；</item>
 ///     <item>工具调用压成一行摘要，例如「已读取 xxx.cs L565-594」「编辑 xxx.cs +34 -3」，参数一律不显示；</item>
 ///     <item>空片段直接丢掉。</item>
 ///   </list>
@@ -66,11 +75,17 @@ public static class MessageParts
                     break;
 
                 case "reasoning":
-                    // 只留标签：思考正文往往很长，摊开就把真正的进展挤没了。
-                    if (!string.IsNullOrWhiteSpace(block["text"]?.GetValue<string>()))
+                    // 保留正文。IDE 每次都传了完整 reasoning（实测 15142 个块全部带 text，
+                    // 中位 95 字符、最长 3400+），以前为了「别把正文挤出屏幕」直接丢掉了 ——
+                    // 结果桌面端和手机端都只剩「深度思考」四个字。
+                    // 现在交给界面折叠显示：能不丢信息，也不占屏幕。
+                    var reasoning = block["text"]?.GetValue<string>();
+
+                    if (!string.IsNullOrWhiteSpace(reasoning))
                     {
-                        result.Add(new MessagePart(MessagePart.KindThinking, "深度思考"));
+                        Add(result, MessagePart.KindReasoning, reasoning);
                     }
+
                     break;
 
                 case "tool-call" when block["tool"] is JsonObject tool:

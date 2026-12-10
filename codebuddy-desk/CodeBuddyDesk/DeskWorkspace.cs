@@ -14,6 +14,12 @@ public sealed class DeskWorkspace : IHostWorkspace
     private const string AgentId = "codebuddy";
     private const string PermissionPrefix = "perm:";
 
+    /// <summary>
+    /// 提问卡片在时间线里的 id 前缀。审批用 <c>perm:</c>、提问用 <c>q:</c>，
+    /// 回包时靠前缀区分走 <c>permission/respond</c> 还是 <c>question/respond</c>。
+    /// </summary>
+    private const string QuestionPrefix = "q:";
+
     private readonly DeskModel _model;
     private readonly Func<int, IdeConnection?> _connectionOf;
     private readonly Func<string> _displayName;
@@ -310,21 +316,81 @@ public sealed class DeskWorkspace : IHostWorkspace
             throw new RemoteException(RemoteProtocol.InvalidParams, "itemId 不是「pid:conversationId」。");
         }
 
-        if (string.IsNullOrEmpty(answer.OptionId))
-        {
-            throw new RemoteException(RemoteProtocol.InvalidParams, "审批必须给出 optionId。");
-        }
-
-        var requestId = answer.EntryId.StartsWith(PermissionPrefix, StringComparison.Ordinal)
-            ? answer.EntryId[PermissionPrefix.Length..]
-            : answer.EntryId;
-
         if (_connectionOf(pid) is not { } connection)
         {
             throw new RemoteException(RemoteMethods.NotFound, "这个 IDE 实例已经不在了。");
         }
 
-        await connection.RespondAsync(conversationId, requestId, answer.OptionId).ConfigureAwait(false);
+        // 提问：走 question/respond，答案按「问题id → 选项原文/自由文本」回给 IDE。
+        if (answer.EntryId.StartsWith(QuestionPrefix, StringComparison.Ordinal))
+        {
+            var requestId = answer.EntryId[QuestionPrefix.Length..];
+
+            if (string.IsNullOrEmpty(requestId))
+            {
+                throw new RemoteException(RemoteProtocol.InvalidParams, "提问缺少 requestId。");
+            }
+
+            var answers = BuildAnswers(answer);
+
+            if (answers.Count == 0)
+            {
+                throw new RemoteException(RemoteProtocol.InvalidParams, "提问没有任何答案（answers / freeText 都是空的）。");
+            }
+
+            await connection.AnswerAsync(conversationId, requestId, answers).ConfigureAwait(false);
+            return;
+        }
+
+        // 审批：走 permission/respond，只需要 optionId。
+        if (string.IsNullOrEmpty(answer.OptionId))
+        {
+            throw new RemoteException(RemoteProtocol.InvalidParams, "审批必须给出 optionId。");
+        }
+
+        var permissionId = answer.EntryId.StartsWith(PermissionPrefix, StringComparison.Ordinal)
+            ? answer.EntryId[PermissionPrefix.Length..]
+            : answer.EntryId;
+
+        await connection.RespondAsync(conversationId, permissionId, answer.OptionId).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// 把远端的 <c>answers</c> / <c>freeText</c> 合并成 IDE 要的形状：
+    /// 单选 → 字符串，多选 → 字符串数组，自由输入 → 用户敲的文字。
+    ///
+    /// 同一个问题既有勾选又有自由文本时以勾选为准（手机端不会同时提交两者，
+    /// 但真出现了得有个确定规则）。
+    /// </summary>
+    internal static Dictionary<string, object> BuildAnswers(AcpRespondMessage answer)
+    {
+        var result = new Dictionary<string, object>(StringComparer.Ordinal);
+
+        if (answer.Answers is not null)
+        {
+            foreach (var (fieldId, chosen) in answer.Answers)
+            {
+                if (string.IsNullOrEmpty(fieldId) || chosen is null) continue;
+
+                var picked = chosen.Where(item => !string.IsNullOrWhiteSpace(item)).ToList();
+                if (picked.Count == 0) continue;
+
+                result[fieldId] = picked.Count == 1 ? picked[0] : picked.ToArray();
+            }
+        }
+
+        if (answer.FreeText is not null)
+        {
+            foreach (var (fieldId, text) in answer.FreeText)
+            {
+                if (string.IsNullOrEmpty(fieldId) || string.IsNullOrWhiteSpace(text)) continue;
+                if (result.ContainsKey(fieldId)) continue;
+
+                result[fieldId] = text.Trim();
+            }
+        }
+
+        return result;
     }
 
     public Task<IReadOnlyList<PendingApprovalMessage>> ListPendingApprovalsAsync()
@@ -347,13 +413,127 @@ public sealed class DeskWorkspace : IHostWorkspace
                         EntryId = PermissionPrefix + pending.RequestId,
                         Kind = "permission",
                         Title = pending.Title,
+                        Detail = pending.Detail,
                         Options = [.. pending.Options.Select(o => new AcpOptionMessage { Id = o.Id, Label = o.Label, Detail = o.Kind })]
+                    });
+                }
+
+                // 提问同样要出现在「待处理」里：手机端不打开会话也能看到有人在等回答。
+                // 一张卡片可能有多个问题，Options 摊平展示，真正作答仍走 EntryId + answers。
+                foreach (var question in conversation.OpenQuestions)
+                {
+                    approvals.Add(new PendingApprovalMessage
+                    {
+                        ItemId = ItemId(instance.Pid, conversation.Id),
+                        ProjectId = ProjectId(instance.Pid),
+                        ProjectName = instance.Label,
+                        SessionTitle = conversation.Title,
+                        AgentId = AgentId,
+                        EntryId = QuestionPrefix + question.RequestId,
+                        Kind = "question",
+                        Title = question.Title,
+                        Detail = string.Join("\n", question.Questions.Select(q => "· " + q.Question)),
+                        Options = [.. question.Questions
+                            .SelectMany(q => q.Options)
+                            .Select(o => new AcpOptionMessage { Id = o.Label, Label = o.Label })]
                     });
                 }
             }
         }
 
         return Task.FromResult<IReadOnlyList<PendingApprovalMessage>>(approvals);
+    }
+
+    /// <summary>
+    /// 自检用：把「发给手机端的时间线条目与待处理卡片」按真实数据导出来，
+    /// 用来确认提问卡片真的能被远端看到（而不只是桌面端自己解析出来了）。
+    /// </summary>
+    public string DescribeRemoteView() => DumpRemoteView();
+
+    /// <summary>自检用：验证远端回包答案 → IDE 形状的映射。</summary>
+    public static string CheckAnswerMapping()
+    {
+        var lines = new List<string>();
+
+        void Case(string name, AcpRespondMessage answer, string expect)
+        {
+            var built = BuildAnswers(answer);
+            var text = string.Join(", ", built.Select(kv => kv.Key + "=" + (kv.Value is string[] many
+                ? "[" + string.Join("|", many) + "]"
+                : kv.Value.ToString())));
+
+            lines.Add($"{name}: {text}（应 {expect}）");
+        }
+
+        Case("单选", new AcpRespondMessage
+        {
+            Answers = new() { ["q_0"] = ["同一套泥人 AT 指令"] }
+        }, "q_0=同一套泥人 AT 指令（字符串）");
+
+        Case("多选", new AcpRespondMessage
+        {
+            Answers = new() { ["q_1"] = ["泥人 AT 音响，S10 外挂", "泥人 AT 音响，X30/M20 用"] }
+        }, "q_1=[…|…]（数组）");
+
+        Case("自由输入", new AcpRespondMessage
+        {
+            FreeText = new() { ["q_2"] = "  第三种方案  " }
+        }, "q_2=第三种方案（已 trim）");
+
+        Case("勾选优先于自由文本", new AcpRespondMessage
+        {
+            Answers = new() { ["q_0"] = ["A"] },
+            FreeText = new() { ["q_0"] = "不该生效" }
+        }, "q_0=A");
+
+        Case("空值被忽略", new AcpRespondMessage
+        {
+            Answers = new() { ["q_0"] = [] },
+            FreeText = new() { ["q_1"] = "   " }
+        }, "（空）");
+
+        return string.Join(Environment.NewLine, lines);
+    }
+
+    public string DumpRemoteView()
+    {
+        var lines = new List<string>();
+
+        foreach (var instance in _model.Snapshot().Instances)
+        {
+            foreach (var conversation in instance.Conversations)
+            {
+                var itemId = ItemId(instance.Pid, conversation.Id);
+                var entries = BuildEntries(itemId, conversation);
+
+                lines.Add($"=== {instance.Label} [{conversation.Title}] entries={entries.Count} state={StateOf(conversation)} ===");
+
+                foreach (var entry in entries.Where(e => e.Kind is AcpEntryKinds.Permission or AcpEntryKinds.Question))
+                {
+                    lines.Add($"  entry kind={entry.Kind} id={entry.Id}");
+
+                    if (entry.Permission is { } permission)
+                    {
+                        lines.Add($"    permission title={permission.Title} detail={(permission.Detail ?? "(无)")} " +
+                                  $"options={permission.Options.Count}");
+                    }
+
+                    if (entry.Question is { } question)
+                    {
+                        lines.Add($"    question title={question.Title} fields={question.Fields.Count}");
+
+                        foreach (var field in question.Fields)
+                        {
+                            var choices = string.Join(" | ", field.Choices.Select(c => $"{c.Id}"));
+                            lines.Add($"      - {field.Id}: {field.Prompt} multi={field.MultiSelect} " +
+                                      $"freeText={field.AllowFreeText} choices=[{choices}]");
+                        }
+                    }
+                }
+            }
+        }
+
+        return string.Join(Environment.NewLine, lines);
     }
 
     // ------------------------------------------------------------------ 内部
@@ -413,6 +593,14 @@ public sealed class DeskWorkspace : IHostWorkspace
             previous = entry.Id;
         }
 
+        // 提问卡片同理：agent 停下来等人答，不显示的话手机端会以为「它卡住了」。
+        foreach (var question in conversation.OpenQuestions)
+        {
+            var entry = ToEntry(question, previous);
+            entries.Add(entry);
+            previous = entry.Id;
+        }
+
         return entries;
     }
 
@@ -447,7 +635,37 @@ public sealed class DeskWorkspace : IHostWorkspace
         Permission = new AcpPermissionMessage
         {
             Title = approval.Title,
+            Detail = approval.Detail,
             Options = [.. approval.Options.Select(o => new AcpOptionMessage { Id = o.Id, Label = o.Label, Detail = o.Kind })]
+        }
+    };
+
+    /// <summary>
+    /// 一个待回答的提问 → 远端时间线条目。
+    ///
+    /// 选项的 <c>Id</c> 直接用选项原文：IDE 要求回包时把选项字符串原样放回
+    /// <c>answers["问题id"]</c>，而手机端只会回它拿到的 <c>Id</c>，
+    /// 两端一致才能保证答案原样送到。
+    /// </summary>
+    internal static AcpEntryMessage ToEntry(QuestionSnapshot question, string? afterId) => new()
+    {
+        Id = QuestionPrefix + question.RequestId,
+        Kind = AcpEntryKinds.Question,
+        AfterId = afterId,
+        Question = new AcpQuestionMessage
+        {
+            Title = question.Title,
+            Fields = [.. question.Questions.Select(item => new AcpQuestionFieldMessage
+            {
+                Id = item.Id,
+                Prompt = item.Question,
+                MultiSelect = item.MultiSelect,
+
+                // IDE 的提问卡片一律允许「输入自定义回答」（选项下方就有那个输入框），
+                // 所以这里恒为 true；Options 为空时它更是唯一可行方式。
+                AllowFreeText = true,
+                Choices = [.. item.Options.Select(o => new AcpOptionMessage { Id = o.Label, Label = o.Label })]
+            })]
         }
     };
 
@@ -494,7 +712,8 @@ public sealed class DeskWorkspace : IHostWorkspace
         private readonly Dictionary<string, string> _texts = new(StringComparer.Ordinal);
 
         /// <summary>已经推给设备的审批条目 id；处理掉时按它发 Removed。</summary>
-        private readonly HashSet<string> _permissions = new(StringComparer.Ordinal);
+        /// <summary>当前已推给远端的卡片 id（审批 perm: 与提问 q:）。用来判断哪张卡被处理掉了。</summary>
+        private readonly HashSet<string> _cards = new(StringComparer.Ordinal);
 
         private readonly Timer _timer;
         private int _polling;
@@ -514,7 +733,7 @@ public sealed class DeskWorkspace : IHostWorkspace
 
             foreach (var entry in snapshot.Entries)
             {
-                if (entry.Kind == AcpEntryKinds.Permission) _permissions.Add(entry.Id);
+                if (entry.Kind is AcpEntryKinds.Permission or AcpEntryKinds.Question) _cards.Add(entry.Id);
                 else if (entry.Text is not null) _texts[entry.Id] = entry.Text;
             }
 
@@ -569,19 +788,30 @@ public sealed class DeskWorkspace : IHostWorkspace
                     removed.Add(stale);
                 }
 
-                // 未处理的审批：新增的推上去；处理掉的按 Removed 删掉（历史上允许删除）。
-                var current = new HashSet<string>(conversation.Pending.Select(p => PermissionPrefix + p.RequestId), StringComparer.Ordinal);
+                // 未处理的审批与提问：新增的推上去；处理掉的按 Removed 删掉（历史上允许删除）。
+                var current = new HashSet<string>(
+                    conversation.Pending.Select(p => PermissionPrefix + p.RequestId)
+                        .Concat(conversation.OpenQuestions.Select(q => QuestionPrefix + q.RequestId)),
+                    StringComparer.Ordinal);
 
                 foreach (var pending in conversation.Pending)
                 {
                     var id = PermissionPrefix + pending.RequestId;
 
-                    if (_permissions.Add(id)) upserts.Add(ToEntry(pending, previous));
+                    if (_cards.Add(id)) upserts.Add(ToEntry(pending, previous));
                 }
 
-                foreach (var gone in _permissions.Where(id => !current.Contains(id)).ToList())
+                // 提问也要推：否则手机端永远看不到「有人在等你回答」。
+                foreach (var question in conversation.OpenQuestions)
                 {
-                    _permissions.Remove(gone);
+                    var id = QuestionPrefix + question.RequestId;
+
+                    if (_cards.Add(id)) upserts.Add(ToEntry(question, previous));
+                }
+
+                foreach (var gone in _cards.Where(id => !current.Contains(id)).ToList())
+                {
+                    _cards.Remove(gone);
                     removed.Add(gone);
                 }
 

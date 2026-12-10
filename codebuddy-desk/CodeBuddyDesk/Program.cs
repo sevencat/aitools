@@ -91,7 +91,12 @@ if (args.Contains("--filtercheck"))
 
     lines.Add("");
     lines.Add($"partCount={parts.Count}（应为 10：思考 + 正文 + 8 个工具）");
-    lines.Add($"thinkingCollapsed={parts.Count(p => p.Kind == MessagePart.KindThinking && p.Text == "深度思考") == 1}");
+
+    // 思考正文必须保留（改成 KindReasoning），不能再塌成「深度思考」四个字。
+    lines.Add($"reasoningKept={parts.Any(p => p.Kind == MessagePart.KindReasoning && p.Text.Contains("过滤噪音"))}");
+
+    // 旧行为要彻底不再出现：不能有占位式的 thinking 片段。
+    lines.Add($"noThinkingPlaceholder={!parts.Any(p => p.Kind == MessagePart.KindThinking && p.Text == "深度思考")}");
     lines.Add($"noArgsDump={!all.Contains("file_path") && !all.Contains("old_string") && !all.Contains("new_string")}");
     lines.Add($"noUnicodeEscape={!all.Contains("\\u00")}");
     lines.Add($"noJsonBraces={!all.Contains("\"args\"") && !all.Contains("{\\\"")}");
@@ -1088,6 +1093,88 @@ void WireChecks(DeskWindow desk, Window window, string[] args)
         };
     }
 
+    if (args.Contains("--statedump"))
+    {
+        // 诊断：接上真实 IDE 后，把 Desk 模型里解析出的会话状态全部导出。
+        // 用来定位「IDE 推了 / Desk 收了吗 / 解析对了吗」。
+        window.Opened += async (_, _) =>
+        {
+            var log = Path.Combine(AppPaths.StateDirectory, "statedump.log");
+
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(12));
+                File.WriteAllText(log, desk.DumpConversationStates());
+            }
+            catch (Exception error)
+            {
+                AppLog.Error("statedump", error);
+                File.WriteAllText(log, "failed: " + error);
+            }
+
+            FinishCheck();
+        };
+    }
+
+    if (args.Contains("--remotedump"))
+    {
+        // 诊断：真实数据下，Desk 会发给手机端的时间线/待处理卡片长什么样。
+        // 重点看提问（kind=question）有没有真的出现在里面。
+        window.Opened += async (_, _) =>
+        {
+            var log = Path.Combine(AppPaths.StateDirectory, "remotedump.log");
+
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(12));
+
+                var remote = desk.DescribeRemoteView();
+                var answers = desk.CheckAnswerMapping();
+
+                File.WriteAllText(log,
+                    "--- 远端会看到的内容 ---" + Environment.NewLine + remote +
+                    Environment.NewLine + Environment.NewLine +
+                    "--- 答案映射 ---" + Environment.NewLine + answers);
+            }
+            catch (Exception error)
+            {
+                AppLog.Error("remotedump", error);
+                File.WriteAllText(log, "failed: " + error);
+            }
+
+            FinishCheck();
+        };
+    }
+
+    if (args.Contains("--qshot"))
+    {
+        // 诊断：把「有提问的那个会话」切到前台并截图，核对桌面端到底有没有画出卡片。
+        window.Opened += async (_, _) =>
+        {
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(9));
+
+                var focused = desk.FocusQuestionForCheck();
+                await Task.Delay(1200);
+
+                desk.ScrollSelectedToEndForCheck(desk.FocusedPidForCheck);
+
+                await Task.Delay(800);
+
+                var shot = desk.SaveScreenshot(Path.Combine(AppPaths.StateDirectory, "qshot.png"));
+                File.WriteAllText(Path.Combine(AppPaths.StateDirectory, "qshot.log"), focused + Environment.NewLine + shot);
+            }
+            catch (Exception error)
+            {
+                AppLog.Error("qshot", error);
+                File.WriteAllText(Path.Combine(AppPaths.StateDirectory, "qshot.log"), "failed: " + error);
+            }
+
+            FinishCheck();
+        };
+    }
+
     if (args.Contains("--qrcheck"))
     {
         // 自检：生成配对链接与二维码，用官方 PairingLink 解析器做往返校验，并把二维码画成 ASCII。
@@ -1425,6 +1512,81 @@ void WireChecks(DeskWindow desk, Window window, string[] args)
             catch (Exception error)
             {
                 AppLog.Error("scrollcheck", error);
+                File.WriteAllText(log, "failed: " + error);
+            }
+
+            FinishCheck();
+        };
+    }
+
+    if (args.Contains("--reasoningcheck"))
+    {
+        // 自检：思考正文是否被保留、折叠是否生效、展开状态能否跨重建保持。
+        window.Opened += async (_, _) =>
+        {
+            var log = Path.Combine(AppPaths.StateDirectory, "reasoningcheck.log");
+            var lines = new List<string>();
+
+            try
+            {
+                // 1. 解析层：reasoning 必须变成 KindReasoning 且带正文。
+                var content = System.Text.Json.Nodes.JsonNode.Parse("""
+                [{"type":"reasoning","text":"第一步：先看 X30 的轴语义。LeftY 前进、LeftX 左移。"},
+                 {"type":"text","text":"轴语义已确认。"}]
+                """)!;
+
+                var parts = MessageParts.Parse(content);
+                var reasoning = parts.FirstOrDefault(p => p.Kind == MessagePart.KindReasoning);
+
+                lines.Add("--- 1. 解析层 ---");
+                lines.Add($"reasoningPartKept={reasoning is not null}");
+                lines.Add($"kind={reasoning?.Kind ?? "(无)"} text=\"{reasoning?.Text ?? "(无)"}\"");
+                lines.Add($"noPlaceholder={reasoning?.Text != "深度思考"}（应为 True：不能只剩占位词）");
+
+                // 2. 界面层：默认折叠，点击后展开，再点收回。
+                desk.InjectFakeConversationsForCheck();
+                await Task.Delay(700);
+
+                desk.InjectFakeReasoningForCheck(999999, "check-a", "reasoning-1",
+                    "第一步：先看 X30 的轴语义。LeftY 前进、LeftX 左移、RightX 左转。\n" +
+                    "第二步：确认控制码。\n第三步：状态机要等中间态结束再发下一条指令，否则会打架。");
+                await Task.Delay(700);
+
+                desk.SelectInstanceTabForCheck(999999);
+                desk.SelectConversationForCheck(999999, 0);
+                await Task.Delay(900);
+
+                lines.Add("");
+                lines.Add("--- 2. 界面层（默认应折叠：maxLines=4）---");
+                lines.Add(desk.DescribeReasoningForCheck(999999, 0));
+
+                desk.ToggleReasoningForCheck(999999, 0);
+                await Task.Delay(500);
+
+                lines.Add("");
+                lines.Add("--- 3. 展开后（应 maxLines=0 / trimming=None）---");
+                lines.Add(desk.DescribeReasoningForCheck(999999, 0));
+
+                // 4. 流式重建后展开状态要保住（这是最容易出问题的地方）。
+                desk.AppendFakeMessageForCheck(999999, "check-a", "after-expand", "展开之后又来了一条消息。");
+                await Task.Delay(1200);
+
+                lines.Add("");
+                lines.Add("--- 4. 新消息导致重建后（仍应保持展开）---");
+                lines.Add(desk.DescribeReasoningForCheck(999999, 0));
+
+                desk.ToggleReasoningForCheck(999999, 0);
+                await Task.Delay(500);
+
+                lines.Add("");
+                lines.Add("--- 5. 再点一次收回（应回到 maxLines=4）---");
+                lines.Add(desk.DescribeReasoningForCheck(999999, 0));
+
+                File.WriteAllText(log, string.Join(Environment.NewLine, lines));
+            }
+            catch (Exception error)
+            {
+                AppLog.Error("reasoningcheck", error);
                 File.WriteAllText(log, "failed: " + error);
             }
 

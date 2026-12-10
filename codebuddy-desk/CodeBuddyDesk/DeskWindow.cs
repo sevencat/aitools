@@ -1,6 +1,7 @@
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
+using Avalonia.Input;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Media.Imaging;
@@ -1252,7 +1253,7 @@ public sealed class DeskWindow
         for (var i = same; i < targets.Count; i++)
         {
             var message = targets[i].Message;
-            var row = MessageView(message);
+            var row = MessageView(view, message);
 
             view.Rows.Add((message.Id, targets[i].Signature, row));
             AddRow(row);
@@ -1290,9 +1291,9 @@ public sealed class DeskWindow
 
     /// <summary>
     /// 一条消息 → 若干行。片段分开渲染，像聊天记录那样：
-    /// 正文正常显示；思考只留「深度思考」一行；工具调用是一行灰色摘要。
+    /// 正文正常显示；思考可折叠；工具调用是一行灰色摘要。
     /// </summary>
-    private Control MessageView(MessageSnapshot message)
+    private Control MessageView(ConversationView view, MessageSnapshot message)
     {
         var header = message.Role switch
         {
@@ -1317,9 +1318,10 @@ public sealed class DeskWindow
 
         if (segments.Count == 0) return row;
 
-        foreach (var part in segments)
+        // 片段用下标做 key：同一条消息里可能有多个思考块，靠 messageId + 序号才能各自独立折叠。
+        for (var i = 0; i < segments.Count; i++)
         {
-            row.Add(PartView(part));
+            row.Add(PartView(view, $"{message.Id}|{i}", segments[i]));
         }
 
         // Fluent 2 的卡片式消息：用户一档（淡强调底），其余一档（卡片底）。
@@ -1350,10 +1352,14 @@ public sealed class DeskWindow
     }
 
     // Avalonia 的 TextBlock 默认不折行：长段落必须显式 Wrap，否则整行被窗口右边缘裁掉。
-    private static Control PartView(MessagePart part) => part.Kind switch
+    private static Control PartView(ConversationView view, string key, MessagePart part) => part.Kind switch
     {
-        // 思考不展开正文：一展开就把真正的进展挤出屏幕。用加粗小标题代替图标，免得字体缺字形变方块。
+        // 旧数据里可能还留着只有标签的思考片段（正文没被保存过），保留显示。
         MessagePart.KindThinking => new Label().Text("· " + part.Text).Bold().Wrap(),
+
+        // 思考正文：默认显示前几行，点标题展开全文。
+        // 不能像以前那样直接丢掉 —— 桌面端和手机端都看不到思考内容，agent 卡住时没法判断它在做什么。
+        MessagePart.KindReasoning => ReasoningView(view, key, part),
 
         // 工具调用压成一行，前面加个记号，和正文区分开。
         MessagePart.KindTool => new Label().Text("· " + Shorten(part.Text, 120)).Wrap(),
@@ -1376,6 +1382,72 @@ public sealed class DeskWindow
         // 4000 字符上限只是防超长输出把一次布局拖死，正常回复远到不了。
         _ => MarkdownView(Shorten(part.Text, 4000))
     };
+
+    /// <summary>思考正文默认露出的行数；再长就折起来。</summary>
+    private const int ReasoningPreviewLines = 4;
+
+    /// <summary>
+    /// 思考正文：小字灰底，默认只露 <see cref="ReasoningPreviewLines"/> 行，点标题展开/收起。
+    ///
+    /// 展开状态存在 <see cref="ConversationView.ExpandedReasoning"/> 而不是控件自己身上：
+    /// 流式输出时这条消息会被反复重建，状态挂在控件上会立刻丢失（用户刚展开就被收回）。
+    /// </summary>
+    private static Control ReasoningView(ConversationView view, string key, MessagePart part)
+    {
+        var expanded = view.ExpandedReasoning.Contains(key);
+
+        // 正文用纯文本块而不是 Markdown：思考是模型的草稿，里面常有未闭合的记号，
+        // 走 Markdown 解析既慢又可能渲染成乱码。
+        var body = new Label
+        {
+            Text = part.Text,
+            TextWrapping = TextWrapping.Wrap,
+            TextTrimming = TextTrimming.WordEllipsis,
+            MaxLines = expanded ? 0 : ReasoningPreviewLines,
+            FontSize = DeskTheme.FontSizeSmall,
+            Foreground = DeskTheme.TextSecondary,
+        };
+
+        var toggle = new Label
+        {
+            // 太短的思考不必折叠，也不显示可点提示，免得用户以为还有内容。
+            Text = ToggleText(part.Text.Length, expanded),
+            FontSize = DeskTheme.FontSizeSmall,
+            Cursor = new Cursor(StandardCursorType.Hand),
+
+            // key 挂在控件上：自检拿得到，重建时也不依赖外部注册表。
+            Tag = key,
+        }.Muted();
+
+        toggle.PointerPressed += (_, e) =>
+        {
+            FlipReasoning(view, key, body, toggle);
+            e.Handled = true;
+        };
+
+        return new StackPanel().Spacing(2).Children(toggle, body);
+    }
+
+    /// <summary>
+    /// 切换一个思考块的展开状态。抽成静态方法，自检与真实点击走同一条路径。
+    /// </summary>
+    private static void FlipReasoning(ConversationView view, string key, Label body, Label toggle)
+    {
+        // MaxLines 为 0 表示「不限行数」= 已展开；非 0 表示折叠中。这次要切到相反状态。
+        var expand = body.MaxLines != 0;
+
+        body.MaxLines = expand ? 0 : ReasoningPreviewLines;
+        body.TextTrimming = expand ? TextTrimming.None : TextTrimming.WordEllipsis;
+        toggle.Text = ToggleText(body.Text?.Length ?? 0, expand);
+
+        if (expand) view.ExpandedReasoning.Add(key);
+        else view.ExpandedReasoning.Remove(key);
+    }
+
+    private static string ToggleText(int length, bool expanded) =>
+        expanded
+            ? $"▾ 深度思考（{length} 字，点击收起）"
+            : $"▸ 深度思考（{length} 字）";
 
     /// <summary>
     /// 一段 Markdown 文本 → 控件。MarkdownViewer 自己按内容测量高度，
@@ -2048,6 +2120,80 @@ public sealed class DeskWindow
         if (index >= 0) _tabs.SelectedIndex = index;
     }
 
+    /// <summary>自检用：最近一次 <see cref="FocusQuestionForCheck"/> 选中的实例 pid。</summary>
+    public int FocusedPidForCheck { get; private set; }
+
+    /// <summary>自检用：切到「当前有提问」的实例与会话，滚到底，方便截图核对卡片。</summary>
+    public string FocusQuestionForCheck()
+    {
+        var snapshot = _model.Snapshot();
+
+        var instance = snapshot.Instances.FirstOrDefault(i => i.Conversations.Any(c => c.OpenQuestions.Count > 0));
+        if (instance is null) return "没有任何会话有待回答提问";
+
+        var conversation = instance.Conversations.First(c => c.OpenQuestions.Count > 0);
+
+        FocusedPidForCheck = instance.Pid;
+        SelectInstanceTabForCheck(instance.Pid);
+
+        if (_tabByPid.TryGetValue(instance.Pid, out var tab))
+        {
+            var index = tab.Order.IndexOf(conversation.Id);
+            if (index >= 0)
+            {
+                tab.Selected = conversation.Id;
+                tab.Conversations.SelectedIndex = index;
+            }
+        }
+
+        return $"已切到 {instance.Label} / {conversation.Title}（提问 {conversation.OpenQuestions.Count} 个）";
+    }
+
+    /// <summary>自检用：导出「发给手机端的时间线条目」，确认提问卡片真的在里面。</summary>
+    public string DescribeRemoteView() => NewWorkspaceForCheck().DescribeRemoteView();
+
+    /// <summary>自检用：验证远端回包的答案能正确映射成 IDE 要的形状。</summary>
+    public string CheckAnswerMapping() => DeskWorkspace.CheckAnswerMapping();
+
+    /// <summary>自检用：一个临时 Workspace，只用来算「会发给远端什么」。</summary>
+    private DeskWorkspace NewWorkspaceForCheck() =>
+        new(_model, pid => _connections.FirstOrDefault(c => c.Instance.Pid == pid), () => "check");
+
+    /// <summary>
+    /// 自检用：dump 每个会话的即时状态（活动状态、待审批、待回答提问）。
+    /// 用来判断「IDE 推了 / Desk 收了吗 / 解析对了吗」这三件事卡在哪一层。
+    /// </summary>
+    public string DumpConversationStates()
+    {
+        var snapshot = _model.Snapshot();
+        var lines = new List<string>();
+
+        foreach (var instance in snapshot.Instances)
+        {
+            lines.Add($"=== pid={instance.Pid} {instance.Label} connected={instance.Connected} ===");
+
+            foreach (var conversation in instance.Conversations)
+            {
+                lines.Add($"  [{conversation.Title}] activity={conversation.Activity} " +
+                          $"questions={conversation.OpenQuestions.Count} pending={conversation.Pending.Count} " +
+                          $"error={(conversation.Error ?? "(none)")}");
+
+                foreach (var question in conversation.OpenQuestions)
+                {
+                    lines.Add($"    Q requestId={question.RequestId} title=\"{question.Title}\"");
+
+                    foreach (var item in question.Questions)
+                    {
+                        var options = string.Join(" | ", item.Options.Select(o => o.Label));
+                        lines.Add($"      - [{item.Id}] {item.Question}  multi={item.MultiSelect}  options: {options}");
+                    }
+                }
+            }
+        }
+
+        return string.Join(Environment.NewLine, lines);
+    }
+
     /// <summary>自检用：读回当前会话的滚动位置，判断是不是贴在底部。</summary>
     public string DescribeScrollForCheck(int pid)
     {
@@ -2079,6 +2225,84 @@ public sealed class DeskWindow
 
         _renderedRevision = -1;
         SafeRefresh();
+    }
+
+    /// <summary>自检用：往某条消息里塞一个带正文的思考片段，验证折叠/展开。</summary>
+    public void InjectFakeReasoningForCheck(int pid, string conversationId, string messageId, string reasoning)
+    {
+        var instance = new IdeInstance(pid, "pipe://check", "check", @"f:\github\aitools\check", DateTimeOffset.Now, true);
+
+        IReadOnlyList<MessagePart> parts =
+        [
+            new MessagePart(MessagePart.KindReasoning, reasoning),
+            new MessagePart(MessagePart.KindText, "正文：轴语义已确认。")
+        ];
+
+        _model.UpsertMessage(instance, conversationId, messageId, "assistant", "正文：轴语义已确认。", false, parts);
+
+        _renderedRevision = -1;
+        SafeRefresh();
+    }
+
+    /// <summary>自检用：读回某个思考块的折叠状态与正文长度。</summary>
+    public string DescribeReasoningForCheck(int pid, int index = 0)
+    {
+        if (!_tabByPid.TryGetValue(pid, out var tab)) return "(没有这个实例页)";
+        if (tab.Selected is null || !tab.Views.TryGetValue(tab.Selected, out var view)) return "(没有选中会话)";
+
+        var bodies = new List<(Label Body, Label Toggle)>();
+        CollectReasoning(view.MessageList, bodies);
+
+        if (bodies.Count == 0) return "(界面上没有思考块)";
+
+        var i = Math.Clamp(index, 0, bodies.Count - 1);
+        var (body, toggle) = bodies[i];
+
+        return $"count={bodies.Count} maxLines={body.MaxLines} trimming={body.TextTrimming} " +
+               $"textLength={body.Text?.Length ?? 0} toggle=\"{toggle.Text}\"";
+    }
+
+    /// <summary>自检用：切换第 n 个思考块的展开状态（走和真实点击同一条路径）。</summary>
+    public void ToggleReasoningForCheck(int pid, int index = 0)
+    {
+        if (!_tabByPid.TryGetValue(pid, out var tab)) return;
+        if (tab.Selected is null || !tab.Views.TryGetValue(tab.Selected, out var view)) return;
+
+        var bodies = new List<(Label Body, Label Toggle)>();
+        CollectReasoning(view.MessageList, bodies);
+
+        if (index < 0 || index >= bodies.Count) return;
+
+        var (body, toggle) = bodies[index];
+        var key = toggle.Tag as string ?? "";
+
+        FlipReasoning(view, key, body, toggle);
+    }
+
+    /// <summary>把消息区里的思考块（标题 + 正文）按顺序收集出来。</summary>
+    private static void CollectReasoning(Control root, List<(Label Body, Label Toggle)> result)
+    {
+        switch (root)
+        {
+            case StackPanel panel:
+                var toggle = panel.Children.OfType<Label>()
+                    .FirstOrDefault(label => label.Text?.Contains("深度思考", StringComparison.Ordinal) == true);
+                var body = panel.Children.OfType<Label>()
+                    .FirstOrDefault(label => label.TextWrapping == TextWrapping.Wrap && !ReferenceEquals(label, toggle));
+
+                if (toggle is not null && body is not null) result.Add((body, toggle));
+
+                foreach (var child in panel.Children) CollectReasoning(child, result);
+                break;
+
+            case Decorator decorator when decorator.Child is not null:
+                CollectReasoning(decorator.Child, result);
+                break;
+
+            case Panel generic:
+                foreach (var child in generic.Children) CollectReasoning(child, result);
+                break;
+        }
     }
 
     /// <summary>自检用：把当前会话滚到底部，截图才能看到最新的审批/提问卡片。</summary>
@@ -2477,6 +2701,12 @@ public sealed class DeskWindow
 
         /// <summary>正在由代码设置滚动位置；此时收到的 ScrollChanged 不算用户操作。</summary>
         public bool ApplyingScroll { get; set; }
+
+        /// <summary>
+        /// 已展开的思考块，key = <c>messageId|片段下标</c>。
+        /// 必须存在视图上：流式输出会反复重建同一行，状态跟着控件走会立刻丢。
+        /// </summary>
+        public HashSet<string> ExpandedReasoning { get; } = new(StringComparer.Ordinal);
 
         /// <summary>
         /// 已渲染的消息行，顺序与 <see cref="MessageList"/> 里的一致。
