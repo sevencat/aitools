@@ -1,8 +1,5 @@
 using System.Text;
-using Avalonia;
-using Avalonia.Controls;
-using Avalonia.Media;
-using Avalonia.Threading;
+using AwAUI.UI;
 using CodeBuddyDesk;
 
 // 加 --hold 时自检不自动退出：窗口和对话框留着，方便肉眼检查。
@@ -906,8 +903,9 @@ if (args.Contains("--restartcheck"))
     return;
 }
 
-void WireChecks(DeskWindow desk, Window window, string[] args)
+void WireChecks(DeskWindow desk, Window awWindow, string[] args)
 {
+    var window = new CheckWindow(awWindow);
     if (args.Contains("--healthyreset"))
     {
         // 自检：稳定运行一段时间后，崩溃计数应自动清零（配合 CBD_HEALTHY_SECONDS 缩短等待）。
@@ -1309,8 +1307,11 @@ void WireChecks(DeskWindow desk, Window window, string[] args)
                 AppLog.Error("hostcheck", error);
             }
 
-            var timer = new DispatcherTimer().IntervalMs(60000).OnTick(() =>
+            IDisposable? timer = null;
+            timer = Ui.Every(60000, () =>
             {
+                _ = timer;
+
                 try
                 {
                     File.AppendAllText(log, Environment.NewLine + "final: " + desk.Describe());
@@ -1322,8 +1323,6 @@ void WireChecks(DeskWindow desk, Window window, string[] args)
 
                 FinishCheck();
             });
-
-            timer.Start();
         };
     }
 
@@ -1377,8 +1376,11 @@ void WireChecks(DeskWindow desk, Window window, string[] args)
         // 自检：等界面把数据渲染出来，写一份报告再退出。
         window.Opened += (_, _) =>
         {
-            var timer = new DispatcherTimer().IntervalMs(6000).OnTick(() =>
+            IDisposable? timer = null;
+            timer = Ui.Every(6000, () =>
             {
+                _ = timer;
+
                 try
                 {
                     File.WriteAllText(Path.Combine(AppPaths.StateDirectory, "uicheck.log"), desk.Describe());
@@ -1390,8 +1392,6 @@ void WireChecks(DeskWindow desk, Window window, string[] args)
 
                 FinishCheck();
             });
-
-            timer.Start();
         };
     }
 
@@ -1588,6 +1588,14 @@ void WireChecks(DeskWindow desk, Window window, string[] args)
                 lines.Add($"kind={reasoning?.Kind ?? "(无)"} text=\"{reasoning?.Text ?? "(无)"}\"");
                 lines.Add($"noPlaceholder={reasoning?.Text != "深度思考"}（应为 True：不能只剩占位词）");
 
+                var remoteMessage = new MessageSnapshot(
+                    "remote-1", "assistant", MessageParts.Flatten(parts), false, false, parts);
+                var remoteConversation = new ConversationSnapshot("remote-c", "t", "idle", false, [remoteMessage], [], []);
+                var keptRemote = DeskWorkspace.BuildEntries("1:remote-c", remoteConversation, hideReasoning: false);
+                var hiddenRemote = DeskWorkspace.BuildEntries("1:remote-c", remoteConversation, hideReasoning: true);
+                lines.Add($"remoteKeepsReasoning={keptRemote.FirstOrDefault()?.Text?.Contains("第一步") == true}（关掉过滤应保留）");
+                lines.Add($"remoteHidesReasoning={hiddenRemote.FirstOrDefault()?.Text?.Contains("第一步") == false && hiddenRemote.All(e => e.Text?.Contains("轴语义已确认") == true)}（打开过滤应去掉）");
+
                 // 2. 界面层：默认折叠，点击后展开，再点收回。
                 desk.InjectFakeConversationsForCheck();
                 await Task.Delay(700);
@@ -1644,7 +1652,7 @@ void WireChecks(DeskWindow desk, Window window, string[] args)
         // 自检：字号与基线高来自 DeskTheme，字体家族要等平台起来才问得到。
         window.Opened += (_, _) =>
         {
-            var font = FontManager.Current.DefaultFontFamily.Name;
+            var font = Ui.DefaultFontFamily;
             var lines = new[]
             {
                 $"theme FontSize={DeskTheme.FontSize} Small={DeskTheme.FontSizeSmall} baseHeight={DeskTheme.BaseControlHeight}",
@@ -1730,7 +1738,7 @@ void WireChecks(DeskWindow desk, Window window, string[] args)
     }
 }
 
-// 窗口由 Avalonia 在框架初始化时创建，自检钩子挂到 DeskApp.Ready 上跟着走。
+// 窗口由 AwAUI 在框架初始化时创建，自检钩子挂到 DeskApp.Ready 上跟着走。
 DeskApp.Ready = (desk, window) => WireChecks(desk, window, args);
 
 try
@@ -1765,12 +1773,7 @@ static void InstallExceptionHooks()
             AppLog.Error("task", e.Exception, "未被 await 的任务里抛出的异常");
         };
 
-        // UI 线程的异常：记下来并继续跑，一个控件刷新失败不该让整个程序退出。
-        Dispatcher.UIThread.UnhandledException += (_, e) =>
-        {
-            AppLog.Error("ui", e.Exception, "UI 线程/定时器里抛出的异常（已拦截，继续运行）");
-            e.Handled = true;
-        };
+        // UI 线程的异常由 Ui.Post 的 SafeRun 兜住并记日志（见 Ui.cs）。
 
         AppDomain.CurrentDomain.UnhandledException += (_, e) =>
         {
@@ -1882,5 +1885,25 @@ static string RunBds(string directory, params string[] arguments)
     catch (Exception error)
     {
         return "(异常) " + error.Message;
+    }
+}
+
+internal sealed class CheckWindow
+{
+    private readonly Window _window;
+
+    public CheckWindow(Window window) => _window = window;
+
+    public static implicit operator CheckWindow(Window window) => new(window);
+
+    public event EventHandler? Opened
+    {
+        add
+        {
+            if (value is not null) _window.Opened += _ => value(this, EventArgs.Empty);
+        }
+        remove
+        {
+        }
     }
 }

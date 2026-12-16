@@ -142,7 +142,11 @@ public sealed class OctopusHostRunner : IAsyncDisposable
             .ConfigureAwait(false);
 
         var devices = new PairedPeerStore(Path.Combine(_stateDirectory, "devices.json"));
-        var workspace = new DeskWorkspace(_model, _connectionOf, () => _settings.DisplayName);
+        var workspace = new DeskWorkspace(
+            _model,
+            _connectionOf,
+            () => _settings.DisplayName,
+            () => _settings.HideReasoningFromRemote);
 
         var host = new RemoteHostService(
             _identity,

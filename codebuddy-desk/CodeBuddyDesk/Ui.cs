@@ -22,7 +22,7 @@ internal static class DeskTheme
     public const double CardRadius = 8;
 
     /// <summary>单行按钮/输入框的统一高度（自检与布局约定）。</summary>
-    public const double BaseControlHeight = 32;
+    public const double BaseControlHeight = 28;
 
     public const string WindowBackground = "#FFFFFF";
     public const string CardBackground = "#FFFFFF";
@@ -47,8 +47,8 @@ internal static class DeskStyles
             height: 100%;
             display: flex;
             flex-direction: column;
-            padding: 10px;
-            gap: 8px;
+            padding: 8px;
+            gap: 6px;
             background-color: var(--aw-bg);
             color: var(--aw-text);
             font-size: 14px;
@@ -61,16 +61,58 @@ internal static class DeskStyles
             flex-wrap: wrap;
             align-items: center;
             gap: 6px;
+            padding: 6px 8px;
+            border: 1px solid #E3E6EB;
+            border-radius: 8px;
+            background-color: #F7F8FA;
+        }
+
+        .desk-tool-btn {
+            min-height: 28px;
+            padding: 3px 12px;
+            font-size: 12px;
+            border-radius: 6px;
+        }
+
+        .desk-toolbar-meta {
+            display: flex;
+            flex-direction: row;
+            flex-wrap: nowrap;
+            align-items: center;
+            gap: 5px;
+            padding: 3px 10px;
+            border: 1px solid #E3E6EB;
+            border-radius: 999px;
+            background-color: #FFFFFF;
+        }
+
+        .desk-toolbar-meta-text {
+            font-size: 12px;
+            color: var(--aw-text-muted);
+            white-space: nowrap;
+        }
+
+        .desk-toolbar-meta-hint {
+            font-size: 12px;
+            color: var(--aw-text-muted);
+            white-space: nowrap;
+        }
+
+        .desk-toolbar-divider {
+            height: 1px;
+            margin: 0 2px;
+            background-color: var(--aw-border);
+            flex-shrink: 0;
         }
 
         .desk-status {
             display: flex;
             flex-direction: column;
-            gap: 2px;
+            gap: 1px;
         }
 
         .desk-status-line {
-            font-size: 12px;
+            font-size: 11px;
             color: var(--aw-text-muted);
             white-space: pre-wrap;
             overflow-wrap: anywhere;
@@ -81,23 +123,29 @@ internal static class DeskStyles
             flex-direction: row;
             flex-wrap: wrap;
             align-items: center;
-            gap: 8px;
-            font-size: 12px;
+            gap: 6px;
+            font-size: 11px;
             color: var(--aw-text-muted);
         }
 
-        .desk-instance-tabs {
+        .desk-tabs {
             display: flex;
             flex-direction: row;
-            flex-wrap: wrap;
+            flex-wrap: nowrap;
             align-items: flex-end;
             gap: 2px;
+            overflow-x: auto;
+            overflow-y: hidden;
             border-bottom: 1px solid var(--aw-border);
         }
 
-        .desk-instance-tab {
-            padding: 5px 12px;
-            font-size: 13px;
+        .desk-tabs > * {
+            flex-shrink: 0;
+        }
+
+        .desk-tab {
+            padding: 4px 10px;
+            font-size: 12px;
             border-radius: 6px 6px 0 0;
             border: 1px solid transparent;
             border-bottom: none;
@@ -106,11 +154,11 @@ internal static class DeskStyles
             white-space: nowrap;
         }
 
-        .desk-instance-tab:hover {
+        .desk-tab:hover {
             background-color: var(--aw-control);
         }
 
-        .desk-instance-tab.is-active {
+        .desk-tab.is-active {
             background-color: var(--aw-surface);
             border-color: var(--aw-border);
             color: var(--aw-text);
@@ -122,36 +170,7 @@ internal static class DeskStyles
             min-height: 0;
             display: flex;
             flex-direction: column;
-            gap: 6px;
-        }
-
-        .desk-conv-tabs {
-            display: flex;
-            flex-direction: row;
-            flex-wrap: wrap;
-            align-items: center;
-            gap: 4px;
-        }
-
-        .desk-conv-tab {
-            padding: 3px 10px;
-            font-size: 12px;
-            border-radius: 6px;
-            border: 1px solid transparent;
-            background-color: transparent;
-            color: var(--aw-text-muted);
-            white-space: nowrap;
-        }
-
-        .desk-conv-tab:hover {
-            background-color: var(--aw-control);
-        }
-
-        .desk-conv-tab.is-active {
-            background-color: var(--aw-accent);
-            border-color: var(--aw-accent);
-            color: var(--aw-accent-text);
-            font-weight: 600;
+            gap: 5px;
         }
 
         .desk-error-banner {
@@ -172,30 +191,30 @@ internal static class DeskStyles
             overflow-x: hidden;
             display: flex;
             flex-direction: column;
-            gap: 6px;
-            padding: 4px 2px;
+            gap: 5px;
+            padding: 2px 2px;
         }
 
         .desk-message-list {
             display: flex;
             flex-direction: column;
-            gap: 6px;
+            gap: 5px;
         }
 
         .desk-message-row {
             display: flex;
             flex-direction: column;
-            gap: 4px;
+            gap: 3px;
         }
 
         .desk-card {
-            padding: 8px 10px;
+            padding: 6px 8px;
             border: 1px solid var(--aw-border);
-            border-radius: 8px;
+            border-radius: 7px;
             background-color: var(--aw-surface);
             display: flex;
             flex-direction: column;
-            gap: 4px;
+            gap: 3px;
         }
 
         .desk-card.is-approval {
@@ -233,7 +252,7 @@ internal static class DeskStyles
         }
 
         .desk-muted {
-            font-size: 12px;
+            font-size: 11px;
             color: var(--aw-text-muted);
         }
 
@@ -267,12 +286,25 @@ internal static class DeskStyles
             min-width: 0;
         }
 
+        .desk-card.is-reasoning {
+            align-items: stretch;
+            text-align: left;
+        }
+
+        .desk-reasoning-toggle {
+            align-self: flex-start;
+            justify-content: flex-start;
+            text-align: left;
+        }
+
         .desk-reasoning-text {
-            font-size: 12px;
+            font-size: 14px;
             color: var(--aw-text-muted);
             white-space: pre-wrap;
             overflow-wrap: anywhere;
             line-height: 1.45;
+            text-align: left;
+            align-self: stretch;
         }
 
         .desk-reasoning-clamped {

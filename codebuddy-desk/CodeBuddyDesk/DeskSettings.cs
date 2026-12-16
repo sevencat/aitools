@@ -56,10 +56,24 @@ public sealed class DeskSettings
     /// </summary>
     public bool AutoContinue { get; private set; }
 
+    /// <summary>
+    /// 发送给手机/中继时去掉「深度思考」内容（界面里默认折叠的隐藏部分）。
+    /// 缺省开：这部分通常只是排查细节，没必要跟着对话一起转发。
+    /// 只影响远端，桌面端本地仍保留并可展开。
+    /// </summary>
+    public bool HideReasoningFromRemote { get; private set; } = true;
+
     /// <summary>切换「空闲时自动继续」。</summary>
     public void SetAutoContinue(bool enabled)
     {
         AutoContinue = enabled;
+        Save();
+    }
+
+    /// <summary>切换「远端不发送深度思考」。</summary>
+    public void SetHideReasoningFromRemote(bool enabled)
+    {
+        HideReasoningFromRemote = enabled;
         Save();
     }
 
@@ -143,6 +157,12 @@ public sealed class DeskSettings
                 AutoContinue = autoContinue.ValueKind == JsonValueKind.True;
             }
 
+            if (root.TryGetProperty("hideReasoningFromRemote", out var hideReasoning))
+            {
+                // 缺省 true：旧配置没有这个键时按「不转发思考内容」处理。
+                HideReasoningFromRemote = hideReasoning.ValueKind != JsonValueKind.False;
+            }
+
             string result;
 
             if (root.TryGetProperty("displayName", out var node) &&
@@ -183,7 +203,8 @@ public sealed class DeskSettings
                 relayUrl = RelayUrl,
                 relayAccessKey = RelayAccessKey,
                 autoStart = AutoStart,
-                autoContinue = AutoContinue
+                autoContinue = AutoContinue,
+                hideReasoningFromRemote = HideReasoningFromRemote
             };
 
             File.WriteAllText(_file, JsonSerializer.Serialize(payload, Json));

@@ -9,8 +9,8 @@ namespace CodeBuddyDesk;
 
 /// <summary>
 /// 主窗口。界面数据来自 <see cref="DeskModel"/> 的不可变快照；
-/// 界面每次只重建「当前实例的当前会话」，其余会话只同步标题并标脏，
-/// 切过去时再从最新快照重新加载。
+/// 定时刷新只重建「当前实例的当前会话」，其余会话只同步标题并标脏，
+/// 切换 tab 时再从最新快照重新加载。
 /// </summary>
 public sealed partial class DeskWindow : IDisposable
 {
@@ -19,7 +19,6 @@ public sealed partial class DeskWindow : IDisposable
         public InstanceState(int pid) => Pid = pid;
 
         public int Pid { get; }
-        public string Label { get; set; } = "IDE";
         public string HeaderText { get; set; } = "IDE";
         public List<string> Order { get; } = [];
         public Dictionary<string, ConversationState> Views { get; } = new(StringComparer.Ordinal);
@@ -29,25 +28,26 @@ public sealed partial class DeskWindow : IDisposable
 
     private sealed class ConversationState
     {
-        public ConversationState(string id)
+        public ConversationState(string id, Action<ConversationState> onScrolled)
         {
             Id = id;
             Scroll = new ScrollController();
-            Scroll.Scrolled += _ => OnScrollStateChanged(this);
+            Scroll.Scrolled += _ => onScrolled(this);
         }
 
         public string Id { get; }
-        public string Title { get; set; } = "会话";
+        public int Pid { get; set; }
         public string HeaderText { get; set; } = "会话";
 
-        /// <summary>这个消息区是否已经从快照加载过（隐藏的会话可以保留旧内容）。</summary>
+        /// <summary>该会话的消息区是否已经按快照加载过。</summary>
         public bool Loaded { get; set; }
 
-        /// <summary>快照有变化而该会话当前没显示：切回来时重新加载。</summary>
+        /// <summary>快照有变化但该会话没显示：切回来时重新加载。</summary>
         public bool Stale { get; set; } = true;
 
         public ConversationSnapshot? LoadedConversation { get; set; }
-        public ConversationPlan? Plan { get; set; }
+        public string Signature { get; set; } = "";
+        public int ErrorBannerRevision { get; set; } = -1;
 
         public bool WantBottom { get; set; } = true;
         public bool ApplyingScroll { get; set; }
@@ -59,6 +59,32 @@ public sealed partial class DeskWindow : IDisposable
         public Dictionary<string, string> FreeDraft { get; } = new(StringComparer.Ordinal);
 
         public ScrollController Scroll { get; }
+        public ConversationComponent? Component { get; set; }
+    }
+
+    /// <summary>
+    /// 会话消息区：独立组件，只有当前显示的那个会话会被挂到界面上。
+    /// 内容变化时只让它自己失效重绘，不影响整个窗口。
+    /// </summary>
+    private sealed class ConversationComponent : Component
+    {
+        private readonly DeskWindow _window;
+        private readonly ConversationState _state;
+        private readonly State<int> _revision = new(0);
+
+        public ConversationComponent(DeskWindow window, ConversationState state)
+        {
+            _window = window;
+            _state = state;
+        }
+
+        public new void Invalidate() => _revision.Value++;
+
+        protected override Node Build()
+        {
+            _ = _revision.Value;
+            return _window.BuildMessageList(_state);
+        }
     }
 
     private readonly Window _window;
@@ -78,12 +104,9 @@ public sealed partial class DeskWindow : IDisposable
     private IDisposable? _autoTimer;
     private bool _started;
     private bool _disposed;
-    private bool _closed;
     private bool _refreshing;
     private int _autoContinueBusy;
-
-    private int _uiThreadId;
-    private int _uiNonce;
+    private long _renderedRevision = -1;
 
     // ---- 界面状态（由 Refresh 同步，BuildRoot 只读这些字段） ----
 
@@ -96,52 +119,41 @@ public sealed partial class DeskWindow : IDisposable
     private string _hostButtonText = "启动";
     private string _relayButtonText = "连中继";
     private string _status = "启动中…";
-    private string _remoteText = "";
     private string _autoLine = "自动继续：关";
-    private string _nameHintText = "";
-    private string _pairingSignature = "";
-    private string _pairingWho = "";
+    private string _nameHint = "";
+    private string _nameValue = "";
+
     private string _pairingCode = "";
     private string _pairingDeviceId = "";
+    private string _pairingName = "";
 
-    private long _renderedRevision = -1;
-    private string _shownFingerprint = "";
+    private string _relayNotice = "";
+    private string _relayNoticeKind = "";
 
     public DeskWindow(Window window)
     {
         _window = window;
-        _uiThreadId = Environment.CurrentManagedThreadId;
         _settings = new DeskSettings(AppPaths.StateDirectory);
-        _nameHintText = AppPaths.Description;
+        _nameValue = _settings.DisplayName;
+        _nameHint = AppPaths.IsFallback ? AppPaths.Description : "配置在本程序目录";
 
-        _host = new OctopusHostRunner(
-            _model,
-            pid => _connections.FirstOrDefault(c => c.Instance.Pid == pid),
-            _settings,
-            17890);
+        _host = new OctopusHostRunner(_model, pid => _connections.FirstOrDefault(c => c.Instance.Pid == pid), _settings, 47800);
 
         _window.Opened += _ => Start();
-        _window.Closed += _ =>
-        {
-            _closed = true;
-            _ = OnClosedAsync();
-        };
+        _window.Closed += w => _ = OnClosedAsync();
     }
 
     internal void AttachRoot(DeskRootComponent root)
     {
         _root = root;
-        _uiThreadId = Environment.CurrentManagedThreadId;
     }
 
     internal void Start()
     {
         if (_started || _disposed) return;
         _started = true;
-        _uiThreadId = Environment.CurrentManagedThreadId;
 
         SyncInstances();
-        RefreshHostState();
 
         _tickTimer = Ui.Every(250, SafeRefresh);
         _scanTimer = Ui.Every(3000, () => AppLog.Run("scan", () =>

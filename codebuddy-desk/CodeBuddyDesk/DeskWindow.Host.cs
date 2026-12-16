@@ -1,0 +1,529 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using AwAUI;
+using AwAUI.Platform;
+using AwAUI.UI;
+
+namespace CodeBuddyDesk;
+
+public sealed partial class DeskWindow
+{
+    /// <summary>为 true 时弹窗一律非模态（自检用，避免对话框把检查流程卡死）。</summary>
+    public static bool NonModalDialogs { get; set; }
+
+    private Window CreateDialog(string title, double width, double height)
+    {
+        return new Window(new WindowOptions
+        {
+            Title = title,
+            Size = new Size((float)width, (float)height),
+            Resizable = false,
+        });
+    }
+
+    private void ShowDialogIn(Window dialog, Node content)
+    {
+        dialog.Content = content;
+        dialog.Show();
+    }
+
+    private void ShowRelaySignInDialog(string url, string code)
+    {
+        var dialog = CreateDialog("中继登录", 440, 300);
+
+        var panel = Ui.Box("desk-dialog desk-col",
+            Ui.Txt("在这台电脑上确认一次登录，用手机端同一个账号。", "desk-bold"),
+            Ui.Txt("浏览器里输入下面的验证码（已自动打开浏览器）："),
+            Ui.Txt(code, "desk-tab-btn desk-bold"),
+            Ui.Txt(url, "desk-muted"),
+            Ui.Row(
+                Ui.Btn("再开一次浏览器", () => OpenInBrowser(url)),
+                Ui.Btn("关闭", dialog.Close)));
+
+        ShowDialogIn(dialog, panel);
+    }
+
+    private void ShowRelaySettings()
+    {
+        var urlBox = Ui.Input(string.IsNullOrWhiteSpace(_settings.RelayUrl) ? OctopusHostRunner.DefaultRelayUrl : _settings.RelayUrl, _ => { }, "中继地址");
+        var keyBox = Ui.Input(_settings.RelayAccessKey, _ => { }, "访问密钥");
+
+        var dialog = CreateDialog("中继设置", 440, 360);
+
+        var panel = Ui.Box("desk-dialog desk-col",
+            Ui.Txt("中继地址", "desk-bold"),
+            urlBox,
+            Ui.Txt("访问密钥（自建中继填，官方中继留空）"),
+            keyBox,
+            Ui.Row(
+                Ui.Btn("保存", () =>
+                {
+                    _settings.SetRelay(urlBox.Text, keyBox.Text);
+                    _status = "中继设置已保存（改地址后重新点「连中继」生效）";
+                    dialog.Close();
+                    RequestInvalidate();
+                }),
+                Ui.Btn("取消", dialog.Close)));
+
+        ShowDialogIn(dialog, panel);
+    }
+
+    private void OpenInBrowser(string url)
+    {
+        try
+        {
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = url,
+                UseShellExecute = true
+            });
+        }
+        catch (Exception error)
+        {
+            _status = "打不开浏览器：" + error.Message + " · 手动打开 " + url;
+            RequestInvalidate();
+        }
+    }
+
+    private async Task ShowQrDialogAsync()
+    {
+        if (!_host.IsRunning)
+        {
+            await ToggleHostAsync();
+            if (!_host.IsRunning) return;
+        }
+
+        var dialog = CreateDialog("手机扫码配对", 460, 760);
+        FuncComponent? panel = null;
+
+        Node BuildPanel()
+        {
+            var link = _host.RefreshPairingLink();
+
+            if (string.IsNullOrEmpty(link))
+            {
+                return Ui.Box("desk-dialog desk-col",
+                    Ui.Txt("配对窗口没开或令牌已失效，稍后重试。"),
+                    Ui.Btn("重试", () => panel?.Invalidate()));
+            }
+
+            var (source, pixels) = QrImage.Create(link, 300);
+
+            return Ui.Box("desk-dialog desk-col",
+                Ui.Txt("手机 Octopus 扫码，或复制下面的链接打开：", "desk-bold"),
+                new Image { Source = source, Width = pixels, Height = pixels },
+                Ui.Input(link, _ => { }, null, null, null, null, true),
+                Ui.Row(
+                    Ui.Btn("换个二维码", () => panel?.Invalidate()),
+                    Ui.Btn("关闭", dialog.Close)),
+                Ui.Txt("局域网：" + string.Join(" · ", _host.LanAddresses()), "desk-muted"),
+                Ui.Txt(_host.RelayOnline
+                    ? "中继已在线：手机在任何网络下都能连。"
+                    : "中继未上线：手机需与本机同一局域网；跨网络请先点「连中继」。", "desk-muted"));
+        }
+
+        panel = new FuncComponent(BuildPanel);
+
+        var scroll = Ui.Box("desk-scroll desk-grow", panel);
+        scroll.ScrollController = new ScrollController();
+        ShowDialogIn(dialog, Ui.Box("desk-root desk-col", scroll));
+    }
+
+    private void ShowMoreMenu()
+    {
+        var dialog = CreateDialog("更多", 440, 520);
+        var nameBox = Ui.Input(_nameValue, text => _nameValue = text, "标识");
+
+        var panel = Ui.Box("desk-dialog desk-col",
+            Ui.Txt("标识（服务器与手机端看到的名字）", "desk-bold"),
+            nameBox,
+            Ui.Row(
+                Ui.Btn("保存标识", () =>
+                {
+                    var name = _settings.Rename(nameBox.Text);
+                    nameBox.Text = name;
+                    _nameValue = name;
+                    _nameHint = $"标识已改为「{name}」（服务器与手机端会看到这个名字，改动对下一次连接生效） · {AppPaths.Description}";
+                    _renderedRevision = -1;
+                    dialog.Close();
+                    SafeRefresh();
+                    RequestInvalidate();
+                }),
+                Ui.Btn("中继设置", () =>
+                {
+                    dialog.Close();
+                    ShowRelaySettings();
+                })),
+            Ui.Row(
+                Ui.Btn("配置目录", OpenConfigDirectory),
+                Ui.Btn("退出", Ui.Shutdown)),
+            Ui.Txt("启动时自动开主机并连中继", "desk-bold"),
+            Ui.Row(
+                Ui.Btn(_settings.AutoStart ? "当前：开（点此关闭）" : "当前：关（点此开启）", () =>
+                {
+                    _settings.SetAutoStart(!_settings.AutoStart);
+                    _nameHint = _settings.AutoStart
+                        ? "已开启：下次启动自动开主机并连中继"
+                        : "已关闭：启动后需手动点「启动主机」与「连中继」";
+                    dialog.Close();
+                    SafeRefresh();
+                    RequestInvalidate();
+                })),
+            Ui.Txt("自动连中继只在已登录或配置了访问密钥时生效，不会弹登录框。", "desk-muted"),
+            Ui.Txt("空闲时自动继续（bds ready 有任务就发「继续」）", "desk-bold"),
+            Ui.Row(
+                Ui.Btn(_settings.AutoContinue ? "当前：开（点此关闭）" : "当前：关（点此开启）", () =>
+                {
+                    _settings.SetAutoContinue(!_settings.AutoContinue);
+                    _nameHint = _settings.AutoContinue
+                        ? "已开启：会话空闲 20 秒且 bds ready 有任务时会自动继续（每小时最多 10 次）"
+                        : "已关闭：不会自动给 agent 发指令";
+                    dialog.Close();
+                    SafeRefresh();
+                    RequestInvalidate();
+                })),
+            Ui.Txt("同一批任务催 3 次仍无进展会自动停下，等 bds ready 变化。", "desk-muted"),
+            Ui.Txt("不向手机/中继发送深度思考（折叠的隐藏内容）", "desk-bold"),
+            Ui.Row(
+                Ui.Btn(_settings.HideReasoningFromRemote ? "当前：开（点此关闭）" : "当前：关（点此开启）", () =>
+                {
+                    _settings.SetHideReasoningFromRemote(!_settings.HideReasoningFromRemote);
+                    _nameHint = _settings.HideReasoningFromRemote
+                        ? "已开启：发送给手机/中继时会去掉深度思考内容，桌面本地仍可展开查看"
+                        : "已关闭：深度思考内容会随会话一起发送到手机/中继";
+                    dialog.Close();
+                    SafeRefresh();
+                    RequestInvalidate();
+                })),
+            Ui.Txt("只影响远端显示，桌面端仍保留并可展开查看。", "desk-muted"),
+            Ui.Txt(AppPaths.Description, "desk-muted"));
+
+        ShowDialogIn(dialog, panel);
+    }
+
+    private void OpenConfigDirectory()
+    {
+        try
+        {
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = AppPaths.StateDirectory,
+                UseShellExecute = true
+            });
+        }
+        catch (Exception error)
+        {
+            _nameHint = "打不开目录：" + error.Message;
+            RequestInvalidate();
+        }
+    }
+
+    // ------------------------------------------------------------------ 中继与 host
+
+    private async Task ConnectRelayAsync()
+    {
+        if (_host.RelayOnline)
+        {
+            await _host.StopRelayAsync();
+            _relayButtonText = "连中继";
+            Refresh();
+            RequestInvalidate();
+            return;
+        }
+
+        if (!_host.IsRunning)
+        {
+            await ToggleHostAsync();
+            if (!_host.IsRunning) return;
+        }
+
+        _relayLine = "中继连接中…";
+        RequestInvalidate();
+
+        var connecting = Task.Run(() => _host.ConnectRelayAsync());
+        string? openedUrl = null;
+
+        while (!connecting.IsCompleted)
+        {
+            var url = _host.RelaySignInUrl;
+
+            if (!string.IsNullOrEmpty(url) && url != openedUrl)
+            {
+                openedUrl = url;
+                OpenInBrowser(url);
+                ShowRelaySignInDialog(url, _host.RelaySignInCode ?? "");
+            }
+
+            await Task.Delay(250);
+        }
+
+        try
+        {
+            await connecting;
+        }
+        catch (Exception error)
+        {
+            _relayLine = "中继失败：" + error.Message;
+        }
+
+        Refresh();
+        RequestInvalidate();
+    }
+
+    private async Task ToggleHostAsync()
+    {
+        try
+        {
+            if (_host.IsRunning)
+            {
+                await _host.DisposeAsync();
+                _hostButtonText = "启动";
+            }
+            else
+            {
+                await _host.StartAsync();
+                _hostButtonText = "停止";
+            }
+        }
+        catch (Exception error)
+        {
+            _hostLine = "Octopus 启动失败：" + error.Message;
+        }
+
+        _renderedRevision = -1;
+        Refresh();
+        RequestInvalidate();
+    }
+
+    public bool AutoStartEnabled => _settings.AutoStart;
+
+    public async Task StartHostUnattendedAsync()
+    {
+        _host.AutoAllow = true;
+        await _host.StartAsync();
+        _hostButtonText = "停止";
+        _renderedRevision = -1;
+        Refresh();
+        RequestInvalidate();
+    }
+
+    public async Task StartRelayUnattendedAsync()
+    {
+        await StartHostUnattendedAsync();
+        await _host.ConnectRelayAsync();
+        Refresh();
+        RequestInvalidate();
+    }
+
+    public void ThrowOnUiThreadForCheck()
+    {
+        Ui.Post(() => throw new InvalidOperationException("UI 线程自检异常"));
+    }
+
+    private async Task AutoStartHostAsync()
+    {
+        try
+        {
+            if (!_host.IsRunning) await ToggleHostAsync();
+            if (!_host.IsRunning) return;
+
+            if (_host.RelayOnline) return;
+
+            if (!await _host.CanAutoConnectRelayAsync())
+            {
+                _relayLine = "中继：未登录（点「连中继」登录一次，之后启动会自动连）";
+                AppLog.Info("auto-start", "中继需要人工登录，未自动连接");
+                RequestInvalidate();
+                return;
+            }
+
+            AppLog.Info("auto-start", "自动连接中继");
+            await _host.ConnectRelayAsync(autoOnly: true);
+            RequestInvalidate();
+        }
+        catch (Exception error)
+        {
+            AppLog.Error("auto-start", error);
+        }
+    }
+
+    // ------------------------------------------------------------------ 自动继续
+
+    private async Task AutoContinueTickAsync()
+    {
+        if (Interlocked.Exchange(ref _autoContinueBusy, 1) == 1) return;
+
+        try
+        {
+            await AutoContinueCoreAsync();
+        }
+        finally
+        {
+            Volatile.Write(ref _autoContinueBusy, 0);
+        }
+    }
+
+    private async Task AutoContinueCoreAsync()
+    {
+        if (!_settings.AutoContinue)
+        {
+            if (_autoLine != "自动继续：关")
+            {
+                _autoLine = "自动继续：关";
+                RequestInvalidate();
+            }
+            return;
+        }
+
+        var snapshot = _model.Snapshot();
+        var now = DateTimeOffset.Now;
+        var notes = new List<string>();
+
+        foreach (var (pid, state) in _tabByPid)
+        {
+            if (state.Selected is null) continue;
+
+            var instance = snapshot.Instances.FirstOrDefault(i => i.Pid == pid);
+            var conversation = instance?.Conversations.FirstOrDefault(c => c.Id == state.Selected);
+
+            if (instance is null || conversation is null || !instance.Connected) continue;
+
+            var idle = !conversation.HasInflight && !conversation.Waiting;
+
+            IReadOnlyList<BeadsIssue> ready = [];
+            string? readyError = null;
+
+            if (idle) ready = BeadsReady.Query(instance.Cwd, out readyError);
+
+            var lastRole = conversation.Messages.Count > 0 ? conversation.Messages[^1].Role : null;
+            var decision = _autoContinue.Evaluate(pid, conversation.Id, idle, lastRole, ready, now);
+
+            if (decision.ShouldPrompt)
+            {
+                if (ConnectionFor(pid) is not { } connection) continue;
+
+                await connection.PromptAsync(conversation.Id, decision.Prompt);
+
+                _autoContinue.MarkDispatched(pid, conversation.Id, ready, now);
+
+                AppLog.Info("auto-continue",
+                    $"pid={pid} conv={conversation.Id} 已发送继续指令 · {string.Join(",", ready.Select(i => i.Id))}");
+
+                _renderedRevision = -1;
+                SafeRefresh();
+            }
+
+            var suffix = readyError is null ? "" : $"（bds：{Shorten(readyError, 40)}）";
+            notes.Add(Shorten($"{instance.Label} {decision.Reason}{suffix}", 60));
+        }
+
+        var line = notes.Count == 0
+            ? "自动继续：开（没有可驱动的实例）"
+            : "自动继续：开 · " + string.Join(" · ", notes.Take(2));
+
+        if (line != _autoLine)
+        {
+            _autoLine = line;
+            RequestInvalidate();
+        }
+    }
+
+    private async Task SendActiveAsync()
+    {
+        if (_selectedPid is not { } pid) return;
+        if (!_tabByPid.TryGetValue(pid, out var state)) return;
+        if (state.Selected is not { } conversationId) return;
+
+        var connection = ConnectionFor(pid);
+        if (connection is null)
+        {
+            _status = "没有连接中的 IDE，发不了消息";
+            RequestInvalidate();
+            return;
+        }
+
+        var text = state.Input.Trim();
+        if (text.Length == 0) return;
+
+        try
+        {
+            await connection.PromptAsync(conversationId, text);
+            state.Input = "";
+            _autoContinue.Forget(pid, conversationId);
+            _renderedRevision = -1;
+            SafeRefresh();
+            RequestInvalidate();
+        }
+        catch (Exception error)
+        {
+            AppLog.Error("send", error);
+            _status = "发送失败：" + error.Message;
+            RequestInvalidate();
+        }
+    }
+
+    private async Task CancelActiveAsync()
+    {
+        if (_selectedPid is not { } pid) return;
+        if (!_tabByPid.TryGetValue(pid, out var state)) return;
+        if (state.Selected is not { } conversationId) return;
+
+        var connection = ConnectionFor(pid);
+        if (connection is null) return;
+
+        try
+        {
+            await connection.CancelAsync(conversationId);
+        }
+        catch (Exception error)
+        {
+            AppLog.Error("cancel", error);
+        }
+
+        _renderedRevision = -1;
+        SafeRefresh();
+    }
+
+    private async Task AnswerQuestionAsync(int pid, string conversationId, string requestId, Dictionary<string, object> answers)
+    {
+        var connection = ConnectionFor(pid);
+        if (connection is null) return;
+
+        try
+        {
+            await connection.AnswerAsync(conversationId, requestId, answers);
+        }
+        catch (Exception error)
+        {
+            AppLog.Error("answer", error);
+            _status = "回答失败：" + error.Message;
+        }
+
+        _renderedRevision = -1;
+        SafeRefresh();
+        RequestInvalidate();
+    }
+
+    private async Task RespondAsync(int pid, string conversationId, string requestId, string optionId)
+    {
+        var connection = ConnectionFor(pid);
+        if (connection is null) return;
+
+        try
+        {
+            await connection.RespondAsync(conversationId, requestId, optionId);
+        }
+        catch (Exception error)
+        {
+            AppLog.Error("respond", error);
+            _status = "回复失败：" + error.Message;
+        }
+
+        _renderedRevision = -1;
+        SafeRefresh();
+        RequestInvalidate();
+    }
+}

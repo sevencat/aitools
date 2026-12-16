@@ -1,4 +1,7 @@
+using AwAUI;
 using AwAUI.Desktop;
+using AwAUI.Graphics;
+using AwAUI.Imaging;
 using AwAUI.Platform;
 using AwAUI.Themes.Fluent;
 using AwAUI.UI;
@@ -22,27 +25,34 @@ internal sealed class DeskApp : Application
             {
                 host.UseFluentTheme();
                 host.AddStyleSheet(DeskStyles.Css, "desk.css");
-                Ui.AttachPlatform(host.Dispatcher, context.TextEngine);
+                Ui.AttachPlatform(host.Dispatcher ?? throw new InvalidOperationException("AwAUI 平台缺少 Dispatcher"), context.TextEngine);
             })
-            .Run(new DeskApp(), args);
+            .RunApplication(new DeskApp(), args);
     }
 
     public override void OnFrameworkInitializationCompleted()
     {
         if (Lifetime is DesktopApplicationLifetime desktop)
         {
-            var window = new Window(new WindowOptions
+            var options = new WindowOptions
             {
                 Title = "CodeBuddy Desk",
-                Size = new Size(1180, 820),
-                MinSize = new Size(920, 620),
-            });
+                Size = new Size(1080, 730),
+                MinWidth = 860,
+                MinHeight = 560,
+            };
+
+            if (LoadAppIcon() is { } icon) options.Icon = icon;
+
+            var window = new Window(options);
 
             Window = window;
 
             var desk = new DeskWindow(window);
-            window.Content = new DeskRootComponent(desk);
-            window.Closed += _ =>
+            var root = new DeskRootComponent(desk);
+            desk.AttachRoot(root);
+            window.Content = root;
+            window.Closed += w =>
             {
                 desk.Dispose();
                 if (ReferenceEquals(Window, window)) Window = null;
@@ -57,6 +67,44 @@ internal sealed class DeskApp : Application
     {
         Application.Current?.Lifetime?.Shutdown(0);
     }
+
+    /// <summary>窗口/任务栏图标：嵌在程序里的 app.ico，解出最大一帧交给 AwAUI。</summary>
+    private static Bitmap? LoadAppIcon()
+    {
+        try
+        {
+            using var stream = typeof(DeskApp).Assembly.GetManifestResourceStream("app.ico");
+            if (stream is null) return null;
+
+            using var memory = new MemoryStream();
+            stream.CopyTo(memory);
+
+            var png = IconBuilder.BestFramePng(memory.ToArray());
+            return png is null ? null : PngCodec.Decode(png);
+        }
+        catch (Exception error)
+        {
+            AppLog.Error("app-icon", error);
+            return null;
+        }
+    }
+}
+
+/// <summary>把一个构建函数接到 AwAUI 的响应式重绘上（弹窗内容重建用）。</summary>
+internal sealed class FuncComponent : Component
+{
+    private readonly Func<Node> _build;
+    private readonly State<int> _revision = new(0);
+
+    public FuncComponent(Func<Node> build) => _build = build;
+
+    public new void Invalidate() => _revision.Value++;
+
+    protected override Node Build()
+    {
+        _ = _revision.Value;
+        return _build();
+    }
 }
 
 /// <summary>把 <see cref="DeskWindow.BuildRoot"/> 接到 AwAUI 的响应式重绘上。</summary>
@@ -67,7 +115,7 @@ internal sealed class DeskRootComponent : Component
 
     public DeskRootComponent(DeskWindow window) => _window = window;
 
-    public void Invalidate()
+    public new void Invalidate()
     {
         _revision.Value++;
     }

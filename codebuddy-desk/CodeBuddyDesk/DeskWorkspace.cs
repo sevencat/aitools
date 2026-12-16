@@ -23,12 +23,18 @@ public sealed class DeskWorkspace : IHostWorkspace
     private readonly DeskModel _model;
     private readonly Func<int, IdeConnection?> _connectionOf;
     private readonly Func<string> _displayName;
+    private readonly Func<bool> _hideReasoningFromRemote;
 
-    public DeskWorkspace(DeskModel model, Func<int, IdeConnection?> connectionOf, Func<string> displayName)
+    public DeskWorkspace(
+        DeskModel model,
+        Func<int, IdeConnection?> connectionOf,
+        Func<string> displayName,
+        Func<bool>? hideReasoningFromRemote = null)
     {
         _model = model;
         _connectionOf = connectionOf;
         _displayName = displayName;
+        _hideReasoningFromRemote = hideReasoningFromRemote ?? (() => false);
 
         Info = new HostInfoMessage
         {
@@ -256,7 +262,7 @@ public sealed class DeskWorkspace : IHostWorkspace
             State = StateOf(conversation),
             AgentId = AgentId,
             AgentName = "CodeBuddy",
-            Entries = BuildEntries(itemId, conversation)
+            Entries = BuildEntries(itemId, conversation, HideReasoningFromRemote)
         };
 
         var attachment = new ConversationAttachment(this, itemId, pid, conversationId, snapshot, updated);
@@ -275,7 +281,7 @@ public sealed class DeskWorkspace : IHostWorkspace
             ?? throw new RemoteException(RemoteMethods.NotFound, "没有这个对话。");
 
         var limit = request.Limit <= 0 ? 50 : Math.Min(request.Limit, 200);
-        var entries = BuildEntries(request.ItemId, conversation);
+        var entries = BuildEntries(request.ItemId, conversation, HideReasoningFromRemote);
         var from = request.BeforeId is null ? Math.Max(0, entries.Count - limit) : Math.Max(0, entries.FindIndex(e => e.Id == request.BeforeId));
 
         return Task.FromResult(new AcpHistoryMessage
@@ -504,7 +510,7 @@ public sealed class DeskWorkspace : IHostWorkspace
             foreach (var conversation in instance.Conversations)
             {
                 var itemId = ItemId(instance.Pid, conversation.Id);
-                var entries = BuildEntries(itemId, conversation);
+                var entries = BuildEntries(itemId, conversation, HideReasoningFromRemote);
 
                 lines.Add($"=== {instance.Label} [{conversation.Title}] entries={entries.Count} state={StateOf(conversation)} ===");
 
@@ -568,7 +574,7 @@ public sealed class DeskWorkspace : IHostWorkspace
             _ => AcpStates.Ready
         };
 
-    internal static List<AcpEntryMessage> BuildEntries(string itemId, ConversationSnapshot conversation)
+    internal static List<AcpEntryMessage> BuildEntries(string itemId, ConversationSnapshot conversation, bool hideReasoning = false)
     {
         // 按 Octopus 自己的上限截断：快照最多 40 条、每条 32K 字符，否则会超过单帧 1MB 被拒。
         var recent = conversation.Messages.Count > AcpLimits.SnapshotEntries
@@ -580,7 +586,9 @@ public sealed class DeskWorkspace : IHostWorkspace
 
         foreach (var message in recent)
         {
-            entries.Add(ToEntry(message, previous));
+            if (ShouldHideMessage(message, hideReasoning)) continue;
+
+            entries.Add(ToEntry(message, previous, hideReasoning));
             previous = message.Id;
         }
 
@@ -614,7 +622,7 @@ public sealed class DeskWorkspace : IHostWorkspace
             : text[..AcpLimits.TextChars] + "\n…（已截断）";
     }
 
-    internal static AcpEntryMessage ToEntry(MessageSnapshot message, string? afterId) => new()
+    internal static AcpEntryMessage ToEntry(MessageSnapshot message, string? afterId, bool hideReasoning = false) => new()
     {
         Id = message.Id,
         Kind = message.Role switch
@@ -623,9 +631,27 @@ public sealed class DeskWorkspace : IHostWorkspace
             _ => AcpEntryKinds.Assistant
         },
         AfterId = afterId,
-        Text = Clip(message.Text),
+        Text = Clip(RemoteText(message, hideReasoning)),
         IsStreaming = message.Streaming
     };
+
+    /// <summary>消息是否只剩思考片段——打开过滤时这种消息完全不需要发给远端。</summary>
+    internal static bool ShouldHideMessage(MessageSnapshot message, bool hideReasoning) =>
+        hideReasoning
+        && message.Parts is { Count: > 0 } parts
+        && parts.All(part => part.Kind == MessagePart.KindReasoning);
+
+    /// <summary>
+    /// 远端显示的文本。打开「不发送深度思考」时从分片重建正文，
+    /// 去掉 <see cref="MessagePart.KindReasoning"/>，其余内容和桌面端一致。
+    /// </summary>
+    internal static string RemoteText(MessageSnapshot message, bool hideReasoning)
+    {
+        if (!hideReasoning || message.Parts is not { Count: > 0 } parts) return message.Text;
+
+        var kept = parts.Where(part => part.Kind != MessagePart.KindReasoning).ToList();
+        return kept.Count == 0 ? "" : MessageParts.Flatten(kept);
+    }
 
     internal static AcpEntryMessage ToEntry(ApprovalSnapshot approval, string? afterId) => new()
     {
@@ -668,6 +694,8 @@ public sealed class DeskWorkspace : IHostWorkspace
             })]
         }
     };
+
+    internal bool HideReasoningFromRemote => _hideReasoningFromRemote();
 
     private ConversationSnapshot? FindConversation(int pid, string conversationId)
         => _model.Snapshot().Instances
@@ -762,19 +790,22 @@ public sealed class DeskWorkspace : IHostWorkspace
                 var upserts = new List<AcpEntryMessage>();
                 var removed = new List<string>();
                 var seen = new HashSet<string>(StringComparer.Ordinal);
+                var hideReasoning = _owner.HideReasoningFromRemote;
                 string? previous = null;
 
                 foreach (var message in conversation.Messages)
                 {
+                    if (ShouldHideMessage(message, hideReasoning)) continue;
+
                     seen.Add(message.Id);
 
                     // 和快照里存的一样用截断后的文本比较，否则超长消息会被当成"变了"反复重推。
-                    var text = Clip(message.Text);
+                    var text = Clip(RemoteText(message, hideReasoning));
 
                     if (!_texts.TryGetValue(message.Id, out var known) || known != text)
                     {
                         _texts[message.Id] = text;
-                        upserts.Add(ToEntry(message, previous));
+                        upserts.Add(ToEntry(message, previous, hideReasoning));
                     }
 
                     previous = message.Id;
