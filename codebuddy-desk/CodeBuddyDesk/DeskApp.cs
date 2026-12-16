@@ -37,9 +37,9 @@ internal sealed class DeskApp : Application
             var options = new WindowOptions
             {
                 Title = "CodeBuddy Desk",
-                Size = new Size(1080, 730),
-                MinWidth = 860,
-                MinHeight = 560,
+                Size = new Size(960, 640),
+                MinWidth = 780,
+                MinHeight = 520,
             };
 
             if (LoadAppIcon() is { } icon) options.Icon = icon;

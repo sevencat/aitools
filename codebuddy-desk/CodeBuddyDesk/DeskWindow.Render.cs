@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using AwA.Arc;
 using AwAUI.UI;
+using StreamMark.AwAUI.Rendering;
 
 namespace CodeBuddyDesk;
 
@@ -51,7 +52,7 @@ public sealed partial class DeskWindow
         MessagePart.KindError => Ui.Box("desk-error-banner",
             Ui.Txt("⚠ " + Shorten(part.Text, 800), "desk-text desk-mono")),
 
-        _ => BuildMarkdown(Shorten(part.Text, 4000))
+        _ => BuildMarkdown(Truncate(part.Text, 4000))
     };
 
     /// <summary>正文 Markdown 使用 AwAUI Arc 的 Markdown 控件渲染。</summary>
@@ -61,6 +62,11 @@ public sealed partial class DeskWindow
         {
             Text = text,
             FontSize = 14,
+            StyleOverride = new MarkdownStyle
+            {
+                ForegroundColor = AwAUI.Color.Parse("#111111"),
+                FontSize = 14,
+            },
         };
 
         markdown.OnLinkClicked = args =>
@@ -242,5 +248,12 @@ public sealed partial class DeskWindow
         if (string.IsNullOrEmpty(text)) return "";
         var single = text.ReplaceLineEndings(" ");
         return single.Length <= max ? single : single[..max] + "…";
+    }
+
+    /// <summary>截断但保留原有换行：Markdown 必须拿到多行文本才能正确分段落、标题和列表。</summary>
+    private static string Truncate(string? text, int max)
+    {
+        if (string.IsNullOrEmpty(text)) return "";
+        return text.Length <= max ? text : text[..max] + "…";
     }
 }

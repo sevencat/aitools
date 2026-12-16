@@ -88,13 +88,13 @@ internal static class DeskStyles
 
         .desk-toolbar-meta-text {
             font-size: 12px;
-            color: var(--aw-text-muted);
+            color: #1F1F1F;
             white-space: nowrap;
         }
 
         .desk-toolbar-meta-hint {
             font-size: 12px;
-            color: var(--aw-text-muted);
+            color: #1F1F1F;
             white-space: nowrap;
         }
 
@@ -299,7 +299,7 @@ internal static class DeskStyles
 
         .desk-reasoning-text {
             font-size: 14px;
-            color: var(--aw-text-muted);
+            color: #262626;
             white-space: pre-wrap;
             overflow-wrap: anywhere;
             line-height: 1.45;
