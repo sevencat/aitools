@@ -1,14 +1,13 @@
 using System.IO.Compression;
-using System.Runtime.InteropServices;
-using Avalonia;
-using Avalonia.Media.Imaging;
+using AwAUI.Graphics;
+using AwAUI.Imaging;
 
 namespace CodeBuddyDesk;
 
 /// <summary>
 /// 生成窗口/任务栏图标：CodeBuddy IDE 的官方标识，右下角叠一个「远程」徽标。
 ///
-/// 做法是把官方 <c>code.ico</c> 里最大的一帧读出来（自己解析 ICO，PNG 帧交给 Avalonia 解码），
+/// 做法是把官方 <c>code.ico</c> 里最大的一帧读出来（自己解析 ICO，PNG 帧交给 AwAUI.Imaging 解码），
 /// 放大成 512 见方的母版，再画徽标，最后按 ICO 需要的各档尺寸做面积重采样并编码。
 /// 不引第三方图像库，也不用 System.Drawing —— 只靠 BCL 的 ZLibStream 自己写 PNG/ICO。
 /// </summary>
@@ -235,24 +234,21 @@ public static class IconBuilder
         return result;
     }
 
-    /// <summary>用 Avalonia（Skia）解 PNG 帧，取 BGRA 像素。</summary>
+    /// <summary>用 AwAUI.Imaging 解 PNG 帧，转成 BGRA 像素。</summary>
     private static byte[] DecodePng(byte[] png)
     {
-        using var stream = new MemoryStream(png);
-        using var bitmap = new Bitmap(stream);
-
-        var width = bitmap.PixelSize.Width;
-        var height = bitmap.PixelSize.Height;
+        using var bitmap = PngCodec.Decode(png);
+        var width = bitmap.Width;
+        var height = bitmap.Height;
+        var rgba = bitmap.ToRgbaUnpremultiplied();
         var pixels = new byte[width * height * 4];
-        var handle = GCHandle.Alloc(pixels, GCHandleType.Pinned);
 
-        try
+        for (var i = 0; i < pixels.Length; i += 4)
         {
-            bitmap.CopyPixels(new PixelRect(0, 0, width, height), handle.AddrOfPinnedObject(), pixels.Length, width * 4);
-        }
-        finally
-        {
-            handle.Free();
+            pixels[i] = rgba[i + 2];     // B
+            pixels[i + 1] = rgba[i + 1]; // G
+            pixels[i + 2] = rgba[i];     // R
+            pixels[i + 3] = rgba[i + 3]; // A
         }
 
         return pixels;

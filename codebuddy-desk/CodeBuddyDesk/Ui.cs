@@ -1,328 +1,613 @@
-using Avalonia;
-using Avalonia.Controls;
-using Avalonia.Controls.ApplicationLifetimes;
-using Avalonia.Controls.Primitives;
-using Avalonia.Controls.Templates;
-using Avalonia.Layout;
-using Avalonia.Media;
-using Avalonia.Threading;
+using AwAUI.Text;
+using AwAUI.Threading;
+using AwAUI.UI;
+using ButtonCtl = AwAUI.Controls.Button;
+using TextBoxCtl = AwAUI.Controls.TextBox;
+using UiText = AwAUI.UI.Text;
 
 namespace CodeBuddyDesk;
 
 /// <summary>
 /// 界面上的尺寸与颜色约定。
 ///
-/// 颜色一律走 Fluent 2 的主题资源（<c>TextFillColorSecondaryBrush</c> 这类），
-/// 而不是写死色值：写死的灰在浅色/深色主题下都会显得脏，也跟着系统强调色走不了。
-/// 资源找不到时才退回写死值，保证任何主题下都不会渲染成透明。
+/// 颜色以 CSS 变量（<c>--aw-*</c>，Fluent 主题提供）为主；少数语义色（错误横幅、标签条）直接写色值，
+/// 由样式表和这里统一维护，避免各处散落。
 /// </summary>
 internal static class DeskTheme
 {
     public const double FontSize = 14;
     public const double FontSizeSmall = 12;
-    public const double BaseControlHeight = 30;
 
-    /// <summary>卡片圆角。Fluent 2 的控件圆角是 4~8，卡片取 8。</summary>
+    /// <summary>卡片圆角。</summary>
     public const double CardRadius = 8;
 
-    /// <summary>次要文字（时间戳、辅助说明）。</summary>
-    public static IBrush TextSecondary => Resource("TextFillColorSecondaryBrush", "#5A6472");
+    /// <summary>单行按钮/输入框的统一高度（自检与布局约定）。</summary>
+    public const double BaseControlHeight = 32;
 
-    /// <summary>卡片底：浅一层，浮在窗口背景上。</summary>
-    public static IBrush CardBackground => Resource("CardBackgroundFillColorDefaultBrush", "#FBFBFB");
-
-    /// <summary>卡片描边：很淡的一条，用来分界又不抢眼。</summary>
-    public static IBrush CardStroke => Resource("CardStrokeColorDefaultBrush", "#E3E3E3");
-
-    /// <summary>强调色：选中标签、待处理提示。</summary>
-    public static IBrush Accent => Resource("AccentFillColorDefaultBrush", "#1F6FEB");
-
-    /// <summary>次级填充：自由输入的输入框、次要按钮。</summary>
-    public static IBrush SubtleFill => Resource("SubtleFillColorSecondaryBrush", "#F5F5F5");
-
-    /// <summary>
-    /// 窗口底：比卡片再深一档，卡片才「浮」得起来。
-    ///
-    /// 刻意不用 <c>LayerFillColorDefaultBrush</c>：它是半透明的（#80FFFFFF），
-    /// 而 Win32 后端默认不开 Mica，半透明背景会直接叠在黑底上，整窗发灰。
-    /// <c>ApplicationPageBackgroundThemeBrush</c> 是 Fluent 给「页面底」用的不透明色。
-    /// </summary>
-    public static IBrush WindowBackground => Resource("ApplicationPageBackgroundThemeBrush", "#F3F3F3");
-
-    /// <summary>等宽字体：命令/网址用，字形不易混淆（l / 1 / I、O / 0）。</summary>
-    public static FontFamily MonoFont => new("Consolas, Cascadia Mono, Menlo, DejaVu Sans Mono, monospace");
-
-    private static IBrush Resource(string key, string fallback)
-    {
-        try
-        {
-            if (Application.Current is { } app && app.TryFindResource(key, out var value) && value is IBrush brush)
-            {
-                return brush;
-            }
-        }
-        catch (Exception)
-        {
-            // 资源系统还没初始化（自检早期）就用兜底色。
-        }
-
-        return new SolidColorBrush(Color.Parse(fallback));
-    }
+    public const string WindowBackground = "#FFFFFF";
+    public const string CardBackground = "#FFFFFF";
+    public const string CardStroke = "#E5E5E5";
+    public const string SubtleFill = "#F3F3F3";
+    public const string Accent = "#0067C0";
+    public const string TextSecondary = "#616161";
+    public const string ErrorBackground = "#FDE7E9";
+    public const string ErrorStroke = "#E8A0A6";
 }
 
 /// <summary>
-/// Avalonia 的流式写法小工具：界面代码沿用 new Label().Text("…").Bold() 这种链式风格，
-/// 免得把上百个调用点全改成对象初始化器。这里只做转发，不持有任何状态。
+/// 全局样式表（AwAUI 的 CSS 引擎，布局是 flexbox）。
+/// </summary>
+internal static class DeskStyles
+{
+    public const string Css = """
+        * { box-sizing: border-box; }
+
+        .desk-root {
+            width: 100%;
+            height: 100%;
+            display: flex;
+            flex-direction: column;
+            padding: 10px;
+            gap: 8px;
+            background-color: var(--aw-bg);
+            color: var(--aw-text);
+            font-size: 14px;
+            overflow: hidden;
+        }
+
+        .desk-toolbar {
+            display: flex;
+            flex-direction: row;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 6px;
+        }
+
+        .desk-status {
+            display: flex;
+            flex-direction: column;
+            gap: 2px;
+        }
+
+        .desk-status-line {
+            font-size: 12px;
+            color: var(--aw-text-muted);
+            white-space: pre-wrap;
+            overflow-wrap: anywhere;
+        }
+
+        .desk-pairing {
+            display: flex;
+            flex-direction: row;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 8px;
+            font-size: 12px;
+            color: var(--aw-text-muted);
+        }
+
+        .desk-instance-tabs {
+            display: flex;
+            flex-direction: row;
+            flex-wrap: wrap;
+            align-items: flex-end;
+            gap: 2px;
+            border-bottom: 1px solid var(--aw-border);
+        }
+
+        .desk-instance-tab {
+            padding: 5px 12px;
+            font-size: 13px;
+            border-radius: 6px 6px 0 0;
+            border: 1px solid transparent;
+            border-bottom: none;
+            background-color: transparent;
+            color: var(--aw-text-muted);
+            white-space: nowrap;
+        }
+
+        .desk-instance-tab:hover {
+            background-color: var(--aw-control);
+        }
+
+        .desk-instance-tab.is-active {
+            background-color: var(--aw-surface);
+            border-color: var(--aw-border);
+            color: var(--aw-text);
+            font-weight: 600;
+        }
+
+        .desk-instance-body {
+            flex: 1;
+            min-height: 0;
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+        }
+
+        .desk-conv-tabs {
+            display: flex;
+            flex-direction: row;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 4px;
+        }
+
+        .desk-conv-tab {
+            padding: 3px 10px;
+            font-size: 12px;
+            border-radius: 6px;
+            border: 1px solid transparent;
+            background-color: transparent;
+            color: var(--aw-text-muted);
+            white-space: nowrap;
+        }
+
+        .desk-conv-tab:hover {
+            background-color: var(--aw-control);
+        }
+
+        .desk-conv-tab.is-active {
+            background-color: var(--aw-accent);
+            border-color: var(--aw-accent);
+            color: var(--aw-accent-text);
+            font-weight: 600;
+        }
+
+        .desk-error-banner {
+            padding: 8px 10px;
+            border: 1px solid #F1B8BE;
+            border-radius: 8px;
+            background-color: #FDE7E9;
+            color: #8B1A1A;
+            font-size: 12px;
+            white-space: pre-wrap;
+            overflow-wrap: anywhere;
+        }
+
+        .desk-scroll {
+            flex: 1;
+            min-height: 0;
+            overflow-y: auto;
+            overflow-x: hidden;
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+            padding: 4px 2px;
+        }
+
+        .desk-message-list {
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+        }
+
+        .desk-message-row {
+            display: flex;
+            flex-direction: column;
+            gap: 4px;
+        }
+
+        .desk-card {
+            padding: 8px 10px;
+            border: 1px solid var(--aw-border);
+            border-radius: 8px;
+            background-color: var(--aw-surface);
+            display: flex;
+            flex-direction: column;
+            gap: 4px;
+        }
+
+        .desk-card.is-approval {
+            border-color: #E0C56A;
+            background-color: #FFFBE6;
+        }
+
+        .desk-card.is-question {
+            border-color: #9CC9F0;
+            background-color: #EEF7FF;
+        }
+
+        .desk-card.is-reasoning {
+            border-color: var(--aw-border);
+            background-color: var(--aw-bg);
+        }
+
+        .desk-card.is-error {
+            border-color: #F1B8BE;
+            background-color: #FDE7E9;
+            color: #8B1A1A;
+        }
+
+        .desk-divider {
+            height: 1px;
+            margin: 2px 0;
+            background-color: var(--aw-border);
+            flex-shrink: 0;
+        }
+
+        .desk-text {
+            white-space: pre-wrap;
+            overflow-wrap: anywhere;
+            word-break: break-word;
+        }
+
+        .desk-muted {
+            font-size: 12px;
+            color: var(--aw-text-muted);
+        }
+
+        .desk-bold {
+            font-weight: 600;
+        }
+
+        .desk-mono {
+            font-family: "Cascadia Mono", Consolas, "Courier New", monospace;
+        }
+
+        .desk-row {
+            display: flex;
+            flex-direction: row;
+            align-items: center;
+            gap: 6px;
+        }
+
+        .desk-row-wrap {
+            flex-wrap: wrap;
+        }
+
+        .desk-col {
+            display: flex;
+            flex-direction: column;
+            gap: 4px;
+        }
+
+        .desk-grow {
+            flex: 1;
+            min-width: 0;
+        }
+
+        .desk-reasoning-text {
+            font-size: 12px;
+            color: var(--aw-text-muted);
+            white-space: pre-wrap;
+            overflow-wrap: anywhere;
+            line-height: 1.45;
+        }
+
+        .desk-reasoning-clamped {
+            display: -webkit-box;
+            -webkit-box-orient: vertical;
+            -webkit-line-clamp: 4;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+
+        .desk-composer {
+            display: flex;
+            flex-direction: row;
+            align-items: center;
+            gap: 6px;
+        }
+
+        .desk-composer-box {
+            flex: 1;
+            min-width: 0;
+        }
+
+        .desk-md {
+            display: flex;
+            flex-direction: column;
+            gap: 4px;
+        }
+
+        .desk-md-paragraph {
+            white-space: pre-wrap;
+            overflow-wrap: anywhere;
+            word-break: break-word;
+        }
+
+        .desk-md-heading {
+            display: flex;
+            flex-direction: row;
+            flex-wrap: wrap;
+            align-items: baseline;
+            gap: 4px;
+        }
+
+        .desk-md-inline {
+            display: flex;
+            flex-direction: row;
+            flex-wrap: wrap;
+            align-items: baseline;
+            gap: 2px;
+        }
+
+        .desk-md-bold { font-weight: 600; }
+        .desk-md-em { font-style: italic; }
+
+        .desk-md-code-text {
+            font-family: "Cascadia Mono", Consolas, "Courier New", monospace;
+            font-size: 12px;
+            white-space: pre-wrap;
+            overflow-wrap: anywhere;
+        }
+
+        .desk-md-table {
+            display: flex;
+            flex-direction: column;
+            gap: 2px;
+        }
+
+        .desk-md-table-row {
+            display: flex;
+            flex-direction: row;
+            gap: 8px;
+        }
+
+        .desk-md-cell {
+            flex: 1;
+            min-width: 0;
+        }
+
+        .desk-md-h1 { font-size: 20px; font-weight: 700; }
+        .desk-md-h2 { font-size: 18px; font-weight: 700; }
+        .desk-md-h3 { font-size: 16px; font-weight: 600; }
+        .desk-md-h4 { font-size: 14px; font-weight: 600; }
+        .desk-md-h5 { font-size: 13px; font-weight: 600; }
+        .desk-md-h6 { font-size: 12px; font-weight: 600; }
+
+        .desk-md-code-block {
+            padding: 8px 10px;
+            border: 1px solid var(--aw-border);
+            border-radius: 6px;
+            background-color: var(--aw-control);
+            font-family: "Cascadia Mono", Consolas, "Courier New", monospace;
+            font-size: 12px;
+            white-space: pre-wrap;
+            overflow-wrap: anywhere;
+        }
+
+        .desk-md-inline-code {
+            padding: 0 4px;
+            border-radius: 4px;
+            background-color: var(--aw-control);
+            font-family: "Cascadia Mono", Consolas, "Courier New", monospace;
+            font-size: 12px;
+        }
+
+        .desk-md-quote {
+            padding-left: 8px;
+            border-left: 3px solid var(--aw-border);
+            color: var(--aw-text-muted);
+            display: flex;
+            flex-direction: column;
+            gap: 2px;
+        }
+
+        .desk-md-list {
+            display: flex;
+            flex-direction: column;
+            gap: 2px;
+            padding-left: 18px;
+        }
+
+        .desk-md-list-item {
+            display: flex;
+            flex-direction: row;
+            gap: 6px;
+            align-items: flex-start;
+        }
+
+        .desk-md-bullet {
+            flex-shrink: 0;
+            color: var(--aw-text-muted);
+        }
+
+        .desk-md-link {
+            color: #1F6FEB;
+            text-decoration: underline;
+        }
+
+        .desk-btn-sm {
+            min-height: 24px;
+            padding: 2px 10px;
+            font-size: 12px;
+        }
+
+        .desk-btn-xs {
+            min-height: 20px;
+            padding: 1px 8px;
+            font-size: 11px;
+        }
+
+        .desk-btn-link {
+            min-height: 0;
+            padding: 0 4px;
+            border-color: transparent;
+            background-color: transparent;
+            color: #1F6FEB;
+        }
+
+        .desk-btn-link:hover {
+            background-color: transparent;
+            text-decoration: underline;
+        }
+
+        .desk-tab-btn {
+            border-radius: 6px 6px 0 0;
+        }
+
+        .desk-dialog {
+            padding: 14px;
+            gap: 10px;
+            background-color: var(--aw-bg);
+            color: var(--aw-text);
+            font-size: 14px;
+            display: flex;
+            flex-direction: column;
+            width: 100%;
+            height: 100%;
+        }
+
+        .desk-popup {
+            padding: 8px;
+            gap: 6px;
+            background-color: var(--aw-surface);
+            color: var(--aw-text);
+            border: 1px solid var(--aw-border);
+            border-radius: 8px;
+            display: flex;
+            flex-direction: column;
+            min-width: 180px;
+        }
+        """;
+}
+
+/// <summary>
+/// AwAUI 侧的通用小工具：UI 线程调度、定时器、关闭应用，以及节点构造的简写。
 /// </summary>
 internal static class Ui
 {
-    /// <summary>退出应用（自检跑完后的收尾）。</summary>
-    public static void Shutdown()
+    private static IDispatcher? _dispatcher;
+    private static TextEngine? _textEngine;
+
+    /// <summary>应用启动时由 <see cref="DeskApp"/> 注入平台调度器。</summary>
+    public static void AttachPlatform(IDispatcher dispatcher, TextEngine? textEngine)
     {
-        if (Application.Current?.ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
+        _dispatcher = dispatcher;
+        _textEngine = textEngine;
+    }
+
+    public static IDispatcher? Dispatcher => _dispatcher;
+
+    /// <summary>默认字体族显示名（--fontcheck 用）。</summary>
+    public static string DefaultFontFamily =>
+        _textEngine is { } engine && engine.DefaultFontFamilies.Count > 0
+            ? string.Join(", ", engine.DefaultFontFamilies)
+            : "(unknown)";
+
+    /// <summary>把动作投递到 UI 线程；已在 UI 线程则直接执行。异常记日志不向上抛，避免打断消息循环。</summary>
+    public static void Post(Action action)
+    {
+        if (_dispatcher is { } dispatcher)
         {
-            desktop.Shutdown();
+            if (dispatcher.CheckAccess())
+            {
+                SafeRun(action);
+            }
+            else
+            {
+                dispatcher.Post(() => SafeRun(action));
+            }
+
+            return;
         }
+
+        SafeRun(action);
     }
 
-    // ---- 文本 ----
-
-    public static TextBlock Text(this TextBlock label, string text)
+    private static void SafeRun(Action action)
     {
-        label.Text = text;
-        return label;
-    }
-
-    public static TextBlock Bold(this TextBlock label)
-    {
-        label.FontWeight = FontWeight.Bold;
-        return label;
-    }
-
-    public static TextBlock FontSize(this TextBlock label, double size)
-    {
-        label.FontSize = size;
-        return label;
-    }
-
-    /// <summary>长文本（提示、思考过程、链接）要折行；Avalonia 的 TextBlock 默认不折。</summary>
-    public static TextBlock Wrap(this TextBlock label)
-    {
-        label.TextWrapping = TextWrapping.Wrap;
-        return label;
-    }
-
-    /// <summary>次要信息（时间戳、辅助说明）用主题的次要前景色，别和正文抢注意力。</summary>
-    public static TextBlock Muted(this TextBlock label)
-    {
-        label.Foreground = DeskTheme.TextSecondary;
-        return label;
+        try
+        {
+            action();
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error("ui", ex);
+        }
     }
 
     /// <summary>
-    /// 等宽字体。命令、网址、代码要能一眼分清字符（l / 1 / I、O / 0），
-    /// 审批时更难容忍看错一个字符。
+    /// 定时器：每 <paramref name="milliseconds"/> 毫秒在 UI 线程跑一次 <paramref name="action"/>（替换 Avalonia 的 DispatcherTimer）。
+    /// 返回值可释放以停止。
     /// </summary>
-    public static TextBlock Mono(this TextBlock label)
+    public static IDisposable Every(int milliseconds, Action action)
     {
-        label.FontFamily = DeskTheme.MonoFont;
-        return label;
+        var timer = new System.Threading.Timer(_ => Post(action), null, milliseconds, milliseconds);
+        return new TimerHandle(timer);
     }
 
-    // ---- 按钮 ----
-
-    public static Button Content(this Button button, string text)
+    private sealed class TimerHandle : IDisposable
     {
-        button.Content = text;
-        return button;
-    }
+        private System.Threading.Timer? _timer;
 
-    public static Button OnClick(this Button button, Action handler)
-    {
-        button.Click += (_, _) => handler();
-        return button;
-    }
+        public TimerHandle(System.Threading.Timer timer) => _timer = timer;
 
-    // ---- 面板 ----
-
-    public static T Children<T>(this T panel, params Control[] children)
-        where T : Panel
-    {
-        foreach (var child in children)
+        public void Dispose()
         {
-            panel.Children.Add(child);
+            Interlocked.Exchange(ref _timer, null)?.Dispose();
         }
-
-        return panel;
     }
 
-    public static T Add<T>(this T panel, Control child)
-        where T : Panel
+    /// <summary>退出应用（自检跑完后的收尾）。</summary>
+    public static void Shutdown()
     {
-        panel.Children.Add(child);
-        return panel;
+        Post(() =>
+        {
+            if (DeskApp.Window is { } window)
+            {
+                try
+                {
+                    window.Close();
+                }
+                catch
+                {
+                    // 窗口可能已关闭
+                }
+            }
+
+            DeskApp.RequestExit();
+        });
     }
 
-    public static T Clear<T>(this T panel)
-        where T : Panel
+    // ---- 节点简写 ----
+
+    public static ButtonCtl Btn(string text, Action onClick, string? extraClass = null, bool accent = false, bool enabled = true, string? id = null)
     {
-        panel.Children.Clear();
-        return panel;
+        var button = new ButtonCtl
+        {
+            Children = [new UiText(text)],
+            OnClick = _ => onClick(),
+            IsAccent = accent,
+            IsEnabled = enabled,
+        };
+
+        if (id is not null) button.Id = id;
+        if (extraClass is not null) button.Class = extraClass;
+        return button;
     }
 
-    public static StackPanel Spacing(this StackPanel panel, double spacing)
+    public static UiText Txt(string? text, string? cls = null) =>
+        new(text ?? string.Empty) { Class = cls ?? "desk-text" };
+
+    public static Div Box(string cls, params Node?[] children) =>
+        new() { Class = cls, Children = [.. children] };
+
+    public static Div Col(params Node?[] children) =>
+        new() { Class = "desk-col", Children = [.. children] };
+
+    public static Div Row(params Node?[] children) =>
+        new() { Class = "desk-row", Children = [.. children] };
+
+    public static Div Spacer() => new() { Class = "desk-grow" };
+
+    public static Div Divider() => new() { Class = "desk-divider" };
+
+    public static TextBoxCtl Input(string value, Action<string> onChanged, string? watermark = null, string? cls = null, Action? onSubmit = null, string? id = null, bool multiline = false)
     {
-        panel.Spacing = spacing;
-        return panel;
-    }
+        var box = new TextBoxCtl
+        {
+            Text = value,
+            TextChanged = onChanged,
+            Watermark = watermark,
+        };
 
-    public static StackPanel Orientation(this StackPanel panel, Orientation orientation)
-    {
-        panel.Orientation = orientation;
-        return panel;
-    }
-
-    public static StackPanel Horizontal(this StackPanel panel)
-    {
-        panel.Orientation = Avalonia.Layout.Orientation.Horizontal;
-        return panel;
-    }
-
-    public static WrapPanel Horizontal(this WrapPanel panel)
-    {
-        panel.Orientation = Avalonia.Layout.Orientation.Horizontal;
-        return panel;
-    }
-
-    // ---- 滚动区 ----
-
-    public static ScrollViewer Content(this ScrollViewer scroll, Control content)
-    {
-        scroll.Content = content;
-        return scroll;
-    }
-
-    // ---- 窗口 ----
-
-    public static Window Title(this Window window, string title)
-    {
-        window.Title = title;
-        return window;
-    }
-
-    public static Window Resizable(this Window window, double width, double height)
-    {
-        window.Width = width;
-        window.Height = height;
-        window.CanResize = true;
-        return window;
-    }
-
-    public static Window Fixed(this Window window, double width, double height)
-    {
-        window.Width = width;
-        window.Height = height;
-        window.CanResize = false;
-        return window;
-    }
-
-    public static Window Padding(this Window window, double padding)
-    {
-        window.Padding = new Thickness(padding);
-        return window;
-    }
-
-    public static Window Content(this Window window, Control content)
-    {
-        window.Content = content;
-        return window;
-    }
-
-    // ---- 图片 ----
-
-    public static Image Source(this Image image, IImage source)
-    {
-        image.Source = source;
-        return image;
-    }
-
-    public static Image Width(this Image image, double width)
-    {
-        image.Width = width;
-        return image;
-    }
-
-    public static Image Height(this Image image, double height)
-    {
-        image.Height = height;
-        return image;
-    }
-
-    // ---- 输入框 ----
-
-    public static TextBox Text(this TextBox box, string text)
-    {
-        box.Text = text;
+        if (id is not null) box.Id = id;
+        if (cls is not null) box.Class = cls;
+        if (multiline) box.AcceptsReturn = true;
+        if (onSubmit is not null) box.OnSubmit = _ => onSubmit();
         return box;
     }
-
-    // ---- 定时器 ----
-
-    public static DispatcherTimer IntervalMs(this DispatcherTimer timer, int milliseconds)
-    {
-        timer.Interval = TimeSpan.FromMilliseconds(milliseconds);
-        return timer;
-    }
-
-    public static DispatcherTimer OnTick(this DispatcherTimer timer, Action action)
-    {
-        timer.Tick += (_, _) => action();
-        return timer;
-    }
-}
-
-/// <summary>
-/// 消息之间的细分隔线。用它代替 Avalonia 的 Separator，是因为面板里还要按类型统计分隔线数量，
-/// 而 Separator 的模板在不同主题下高度不一致，自己画一条更稳。
-/// </summary>
-internal sealed class Divider : Border
-{
-    public Divider()
-    {
-        Height = 1;
-        Margin = new Thickness(0, 4);
-        HorizontalAlignment = HorizontalAlignment.Stretch;
-        Background = DeskTheme.CardStroke;
-    }
-}
-
-/// <summary>
-/// Fluent 2 的卡片：圆角 + 淡描边 + 浅底。消息、提示块都用它包一层，
-/// 这样窗口背景和内容之间有层次，长列表也不会糊成一片。
-/// </summary>
-internal sealed class Card : Border
-{
-    public Card(Control? child = null, IBrush? background = null)
-    {
-        Background = background ?? DeskTheme.CardBackground;
-        BorderBrush = DeskTheme.CardStroke;
-        BorderThickness = new Thickness(1);
-        CornerRadius = new CornerRadius(DeskTheme.CardRadius);
-        Padding = new Thickness(10, 8);
-        Child = child;
-    }
-}
-
-/// <summary>
-/// 用委托拼控件树的模板。Avalonia 自带的模板工厂在不同版本里名字不一样，
-/// 自己实现 <see cref="IControlTemplate"/> 只依赖这个稳定接口。
-/// </summary>
-internal sealed class DelegateControlTemplate : IControlTemplate
-{
-    private readonly Func<TemplatedControl, Control> _build;
-
-    public DelegateControlTemplate(Func<TemplatedControl, Control> build) => _build = build;
-
-    public TemplateResult<Control> Build(TemplatedControl control) =>
-        new(_build(control), new NameScope());
 }

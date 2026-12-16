@@ -1327,6 +1327,51 @@ void WireChecks(DeskWindow desk, Window window, string[] args)
         };
     }
 
+    if (args.Contains("--remotecheck"))
+    {
+        // 自检：中继下发的通知（空闲提醒/设备移除/热更新）与配对请求能否落到界面。
+        // 不依赖真实中继服务器：直接模拟事件，核对界面渲染与「拒绝」按钮的结果。
+        window.Opened += async (_, _) =>
+        {
+            var log = Path.Combine(AppPaths.StateDirectory, "remotecheck.log");
+
+            void Write(string text)
+            {
+                try { File.AppendAllText(log, text + Environment.NewLine); } catch (Exception) { }
+            }
+
+            try
+            {
+                try { if (File.Exists(log)) File.Delete(log); } catch (Exception) { }
+
+                // 不启动真实 host：这些通知与配对面板都走模拟事件，避免和正在运行的实例抢端口。
+                Write("[pairing] " + desk.SimulatePairingForCheck("dev-check-0001", "Pixel 9", "123456"));
+                await Task.Delay(400);
+                Write("[pairing-rendered] " + desk.PairingPanelInfo);
+                Write("[pairing-refuse] " + desk.AnswerPairingForCheck(false));
+
+                Write("[idle] " + desk.SimulateRelayEventForCheck("idle-warning", "120"));
+                await Task.Delay(400);
+                Write("[idle-rendered] " + desk.RemoteNoticeInfo);
+
+                Write("[removed] " + desk.SimulateRelayEventForCheck("device-removed", "dev-check-0001"));
+                await Task.Delay(400);
+                Write("[removed-rendered] " + desk.RemoteNoticeInfo);
+
+                Write("[update] " + desk.SimulateRelayEventForCheck("host-update", "2.3.4"));
+                await Task.Delay(400);
+                Write("[update-rendered] " + desk.RemoteNoticeInfo);
+            }
+            catch (Exception error)
+            {
+                AppLog.Error("remotecheck", error);
+                Write("[error] " + error);
+            }
+
+            FinishCheck();
+        };
+    }
+
     if (args.Contains("--uicheck"))
     {
         // 自检：等界面把数据渲染出来，写一份报告再退出。

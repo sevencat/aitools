@@ -31,6 +31,51 @@ public sealed class OctopusHostRunner : IAsyncDisposable
     private CancellationTokenSource? _relayCts;
     private Task? _relayKeepFresh;
 
+    // ------------------------------------------------------------------ 中继下发的通知（界面显示）
+
+    private readonly object _noticeGate = new();
+    private readonly List<string> _relayEvents = [];
+    private string _relayNoticeKind = "";
+    private string _relayNoticeText = "";
+
+    /// <summary>最近一条中继通知（设备被移除、空闲提醒、热更新要求），已格式化给界面直接显示。</summary>
+    public string RelayNotice
+    {
+        get { lock (_noticeGate) return _relayNoticeText; }
+    }
+
+    public string RelayNoticeKind
+    {
+        get { lock (_noticeGate) return _relayNoticeKind; }
+    }
+
+    /// <summary>自检用：收到过的通知流水（kind:text）。</summary>
+    public string RelayEventsSummary
+    {
+        get { lock (_noticeGate) return string.Join(" | ", _relayEvents); }
+    }
+
+    private void SetRelayNotice(string kind, string text)
+    {
+        lock (_noticeGate)
+        {
+            _relayNoticeKind = kind;
+            _relayNoticeText = text;
+            _relayEvents.Add($"{kind}:{text}");
+
+            if (_relayEvents.Count > 20) _relayEvents.RemoveAt(0);
+        }
+    }
+
+    private void ClearRelayNotice()
+    {
+        lock (_noticeGate)
+        {
+            _relayNoticeKind = "";
+            _relayNoticeText = "";
+        }
+    }
+
     public OctopusHostRunner(DeskModel model, Func<int, IdeConnection?> connectionOf, DeskSettings settings, int port)
     {
         _model = model;
@@ -49,10 +94,25 @@ public sealed class OctopusHostRunner : IAsyncDisposable
     /// <summary>服务器与手机端看到的名字；缺省 cbd-机器名，可在界面上改。</summary>
     public string HostName => _settings.DisplayName;
 
-    public string PairingCode { get; private set; } = "";
+    private volatile string _pairingCode = "";
+    private volatile string _pendingDeviceId = "";
+    private volatile string _pendingDeviceName = "";
+
+    // 自检用：不经过真实握手，直接摆出一个「等待确认」的配对请求，验证界面渲染与按钮逻辑。
+    private volatile string _checkPairingCode = "";
+    private volatile string _checkPairingId = "";
+    private volatile string _checkPairingName = "";
+
+    private readonly object _pendingGate = new();
+    private readonly Dictionary<string, PairingRequest> _pendingRequests = new(StringComparer.Ordinal);
+
+    public string PairingCode => _checkPairingCode.Length > 0 ? _checkPairingCode : _pairingCode;
 
     /// <summary>正在等配对的那个设备；界面上点「允许」时用它。</summary>
-    public string PendingDeviceId { get; private set; } = "";
+    public string PendingDeviceId => _checkPairingId.Length > 0 ? _checkPairingId : _pendingDeviceId;
+
+    /// <summary>正在等配对的设备名（对端自报的，界面上显示给人核对）。</summary>
+    public string PendingDeviceName => _checkPairingName.Length > 0 ? _checkPairingName : _pendingDeviceName;
 
     /// <summary>无人值守测试用：任何配对请求直接放行。</summary>
     public bool AutoAllow { get; set; }
@@ -122,18 +182,33 @@ public sealed class OctopusHostRunner : IAsyncDisposable
                     var count = host.Connections.Count;
                     _model.SetClients(count);
 
-                    foreach (var request in host.PairingRequests)
-                    {
-                        PairingCode = request.Sas;
-                        PendingDeviceId = request.DeviceId;
+                    var requests = host.PairingRequests;
 
-                        if (AutoAllow || TakePairingConsent(request.DeviceId)) request.Allow();
+                    lock (_pendingGate)
+                    {
+                        _pendingRequests.Clear();
+
+                        foreach (var item in requests) _pendingRequests[item.DeviceId] = item;
                     }
 
-                    if (host.PairingRequests.Count == 0)
+                    if (requests.Count > 0)
                     {
-                        PairingCode = "";
-                        PendingDeviceId = "";
+                        // 界面一次只展示一个请求：多个同时排队时显示最新的那个。
+                        var request = requests[^1];
+                        _pairingCode = request.Sas;
+                        _pendingDeviceId = request.DeviceId;
+                        _pendingDeviceName = request.Device.Name;
+
+                        foreach (var item in requests)
+                        {
+                            if (AutoAllow || TakePairingConsent(item.DeviceId)) item.Allow();
+                        }
+                    }
+                    else
+                    {
+                        _pairingCode = "";
+                        _pendingDeviceId = "";
+                        _pendingDeviceName = "";
                     }
                 }
                 catch (Exception error)
@@ -280,6 +355,9 @@ public sealed class OctopusHostRunner : IAsyncDisposable
             RelayStatus = "注册中…";
 
             link.Changed += OnRelayLinkChanged;
+            link.DeviceRemoved += OnRelayDeviceRemoved;
+            link.IdleWarning += OnRelayIdleWarning;
+            link.HostUpdateRequested += OnRelayHostUpdateRequested;
 
             _relayLink = link;
             link.Start();
@@ -343,6 +421,96 @@ public sealed class OctopusHostRunner : IAsyncDisposable
         if (link.State == RelayLinkState.Online) _ = Task.Run(RefreshPairingLinkSafe);
     }
 
+    /// <summary>账号里移除了某台设备：立刻断掉它的活动连接，并在界面上留一句说明。</summary>
+    private void OnRelayDeviceRemoved(string deviceId)
+    {
+        if (string.IsNullOrWhiteSpace(deviceId)) return;
+
+        var shortId = deviceId.Length <= 12 ? deviceId : deviceId[..12] + "…";
+        SetRelayNotice("device-removed", $"设备 {shortId} 已被移出账号，连接已断开");
+        AppLog.Info("relay", $"中继通知 device-removed id={deviceId}");
+
+        var host = _host;
+        if (host is null) return;
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var count = await host.DisconnectDeviceAsync(deviceId).ConfigureAwait(false);
+                AppLog.Info("relay", $"已断开被移除设备的连接 {count} 个 id={deviceId}");
+            }
+            catch (Exception error)
+            {
+                AppLog.Error("relay-device-removed", error, $"断开设备失败 id={deviceId}");
+            }
+        });
+    }
+
+    /// <summary>中继提醒即将因空闲自动休眠：只提示，不打断连接。</summary>
+    private void OnRelayIdleWarning(int secondsRemaining)
+    {
+        SetRelayNotice("idle-warning", $"空闲 {secondsRemaining} 秒后将自动休眠");
+        AppLog.Info("relay", $"中继通知 idle-warning seconds={secondsRemaining}");
+    }
+
+    /// <summary>中继要求热更新：本程序没有热更新流程，记下并要求并回报失败。</summary>
+    private void OnRelayHostUpdateRequested(RelayHostUpdateRequest request)
+    {
+        SetRelayNotice("host-update", $"中继要求热更新到 {request.Version}（本程序不支持，已忽略）");
+        AppLog.Info("relay", $"中继通知 host-update version={request.Version} url={request.DownloadUrl} size={request.Size}");
+
+        var link = _relayLink;
+        if (link is null) return;
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await link.ReportHostUpdateStatusAsync("failed", request.Version, "hot update not supported").ConfigureAwait(false);
+            }
+            catch (Exception error)
+            {
+                AppLog.Error("relay-host-update", error, "回报热更新失败状态时出错");
+            }
+        });
+    }
+
+    /// <summary>自检用：直接触发一次中继通知处理（不依赖真实中继服务器）。</summary>
+    public void SimulateRelayEventForCheck(string kind, string argument)
+    {
+        switch (kind)
+        {
+            case "device-removed":
+                OnRelayDeviceRemoved(argument);
+                break;
+            case "idle-warning":
+                OnRelayIdleWarning(int.TryParse(argument, out var seconds) ? seconds : 60);
+                break;
+            case "host-update":
+                OnRelayHostUpdateRequested(new RelayHostUpdateRequest(
+                    string.IsNullOrWhiteSpace(argument) ? "9.9.9" : argument,
+                    "https://example.invalid/update",
+                    new string('0', 64)));
+                break;
+        }
+    }
+
+    /// <summary>自检用：摆出一个等待确认的配对请求。</summary>
+    public void SimulatePairingRequestForCheck(string deviceId, string name, string sas)
+    {
+        _checkPairingId = deviceId;
+        _checkPairingName = name;
+        _checkPairingCode = sas;
+    }
+
+    private void ClearCheckPairing()
+    {
+        _checkPairingCode = "";
+        _checkPairingId = "";
+        _checkPairingName = "";
+    }
+
     private void RefreshPairingLinkSafe()
     {
         try { RefreshPairingLink(); }
@@ -370,6 +538,9 @@ public sealed class OctopusHostRunner : IAsyncDisposable
         if (_relayLink is not null)
         {
             _relayLink.Changed -= OnRelayLinkChanged;
+            _relayLink.DeviceRemoved -= OnRelayDeviceRemoved;
+            _relayLink.IdleWarning -= OnRelayIdleWarning;
+            _relayLink.HostUpdateRequested -= OnRelayHostUpdateRequested;
 
             try { await _relayLink.DisposeAsync().ConfigureAwait(false); }
             catch (Exception) { }
@@ -378,6 +549,7 @@ public sealed class OctopusHostRunner : IAsyncDisposable
         }
 
         RelayStatus = "未连接";
+        ClearRelayNotice();
     }
 
     /// <summary>中继上线后给用户的连接信息（手机端按设备 id 找到这台机器）。</summary>
@@ -502,10 +674,52 @@ public sealed class OctopusHostRunner : IAsyncDisposable
     /// <summary>界面上点「允许配对」时调用。</summary>
     public void AllowPairing(string deviceId)
     {
+        if (string.IsNullOrEmpty(deviceId)) return;
+
+        if (_checkPairingId.Length > 0)
+        {
+            if (deviceId == _checkPairingId) ClearCheckPairing();
+            return;
+        }
+
+        PairingRequest? request;
+        lock (_pendingGate)
+        {
+            _pendingRequests.TryGetValue(deviceId, out request);
+        }
+
+        if (request is not null)
+        {
+            // 手里已有请求对象就直接应答，不必等下一轮轮询。
+            request.Allow();
+            return;
+        }
+
+        // 请求还没轮询到：先记下同意，watch 循环看到后立即放行。
         lock (_consent)
         {
             _consent.Add(deviceId);
         }
+    }
+
+    /// <summary>界面上点「拒绝配对」时调用：直接回绝，不把它加进已配对设备。</summary>
+    public void RefusePairing(string deviceId)
+    {
+        if (string.IsNullOrEmpty(deviceId)) return;
+
+        if (_checkPairingId.Length > 0)
+        {
+            if (deviceId == _checkPairingId) ClearCheckPairing();
+            return;
+        }
+
+        PairingRequest? request;
+        lock (_pendingGate)
+        {
+            _pendingRequests.TryGetValue(deviceId, out request);
+        }
+
+        request?.Refuse();
     }
 
     private readonly HashSet<string> _consent = new(StringComparer.Ordinal);

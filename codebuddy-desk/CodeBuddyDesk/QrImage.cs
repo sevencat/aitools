@@ -1,7 +1,5 @@
-using System.Runtime.InteropServices;
-using Avalonia;
-using Avalonia.Media.Imaging;
-using Avalonia.Platform;
+using AwAUI.Graphics;
+using AwAUI.UI;
 using Octopus.Remote.Security;
 
 namespace CodeBuddyDesk;
@@ -18,10 +16,10 @@ public static class QrImage
     private const int QuietZoneModules = 4;
 
     /// <summary>
-    /// 生成位图：按 <paramref name="targetPixels"/> 选一个整数放大倍数（不小于 3），
+    /// 生成 AwAUI 图片源：按 <paramref name="targetPixels"/> 选一个整数放大倍数（不小于 3），
     /// 返回的 <c>Pixels</c> 是实际边长，显示时请把这个值同时设给 Width 与 Height。
     /// </summary>
-    public static (WriteableBitmap Source, int Pixels) Create(string text, int targetPixels = 260)
+    public static (ImageSource Source, int Pixels) Create(string text, int targetPixels = 260)
     {
         var matrix = QrCodeEncoder.Encode(text, QrErrorCorrectionLevel.Medium);
 
@@ -30,12 +28,12 @@ public static class QrImage
         var width = modules * scale;
         var pixels = new byte[width * width * 4];
 
-        // 全白打底（含静区）。
+        // 全白打底（含静区），RGBA 非预乘。
         for (var i = 0; i < pixels.Length; i += 4)
         {
-            pixels[i] = 0xFF;     // B
+            pixels[i] = 0xFF;     // R
             pixels[i + 1] = 0xFF; // G
-            pixels[i + 2] = 0xFF; // R
+            pixels[i + 2] = 0xFF; // B
             pixels[i + 3] = 0xFF; // A
         }
 
@@ -64,21 +62,7 @@ public static class QrImage
             }
         }
 
-        var bitmap = new WriteableBitmap(
-            new PixelSize(width, width),
-            new Vector(96, 96),
-            PixelFormat.Bgra8888,
-            AlphaFormat.Unpremul);
-
-        using (var buffer = bitmap.Lock())
-        {
-            // 锁出来的行跨度不一定等于 width*4，按行拷贝最稳。
-            for (var y = 0; y < width; y++)
-            {
-                Marshal.Copy(pixels, y * width * 4, IntPtr.Add(buffer.Address, y * buffer.RowBytes), width * 4);
-            }
-        }
-
-        return (bitmap, width);
+        var bitmap = Bitmap.FromRgbaUnpremultiplied(pixels, new PixelSize(width, width));
+        return (ImageSource.FromBitmap(bitmap), width);
     }
 }

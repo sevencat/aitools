@@ -1,72 +1,80 @@
-using Avalonia;
-using Avalonia.Controls;
-using Avalonia.Controls.ApplicationLifetimes;
-using Avalonia.Markup.Xaml.Styling;
-using Avalonia.Themes.Fluent2;
+using AwAUI.Desktop;
+using AwAUI.Platform;
+using AwAUI.Themes.Fluent;
+using AwAUI.UI;
 
 namespace CodeBuddyDesk;
 
 /// <summary>
-/// Avalonia 应用外壳。窗口必须在框架初始化之后才能建，所以模型、窗口、自检钩子的装配
-/// 都挪到这里；Program.cs 只负责命令行自检与启动。
+/// AwAUI 应用入口。主窗口在 <see cref="OnFrameworkInitializationCompleted"/> 里创建，
+/// 自检脚本通过 <see cref="Ready"/> 在窗口出现前挂载交互检查。
 /// </summary>
 internal sealed class DeskApp : Application
 {
-    /// <summary>
-    /// 窗口建好、显示之前调用一次：Program.cs 在这里挂 window.Opened 上的各项自检。
-    /// </summary>
+    public static Window? Window { get; private set; }
+
     public static Action<DeskWindow, Window>? Ready;
 
-    public override void Initialize()
+    public static int Run(string[] args)
     {
-        Styles.Add(new Fluent2Theme());
-
-        // MarkView 的控件模板与 markdown-h1…markdown-table 这些样式类都在它自己的资源里，
-        // 不加这一句 MarkdownViewer 会渲染成一坨没有层级的文本。
-        Styles.Add(new StyleInclude(new Uri("avares://MarkView.Avalonia/"))
-        {
-            Source = new Uri("avares://MarkView.Avalonia/Themes/MarkdownTheme.axaml"),
-        });
+        return AwAppBuilder.Create()
+            .ConfigureHost((host, context) =>
+            {
+                host.UseFluentTheme();
+                host.AddStyleSheet(DeskStyles.Css, "desk.css");
+                Ui.AttachPlatform(host.Dispatcher, context.TextEngine);
+            })
+            .Run(new DeskApp(), args);
     }
 
     public override void OnFrameworkInitializationCompleted()
     {
-        var model = new DeskModel();
-        var desk = new DeskWindow(model);
-        var window = desk.Build();
-        window.FontSize = DeskTheme.FontSize;
-
-        var ready = Ready;
-        Ready = null;
-        ready?.Invoke(desk, window);
-
-        if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
+        if (Lifetime is DesktopApplicationLifetime desktop)
         {
+            var window = new Window(new WindowOptions
+            {
+                Title = "CodeBuddy Desk",
+                Size = new Size(1180, 820),
+                MinSize = new Size(920, 620),
+            });
+
+            Window = window;
+
+            var desk = new DeskWindow(window);
+            window.Content = new DeskRootComponent(desk);
+            window.Closed += _ =>
+            {
+                desk.Dispose();
+                if (ReferenceEquals(Window, window)) Window = null;
+            };
+
             desktop.MainWindow = window;
+            Ready?.Invoke(desk, window);
         }
-        else
-        {
-            window.Show();
-        }
-
-        base.OnFrameworkInitializationCompleted();
     }
 
-    /// <summary>
-    /// win-x64 专用启动链：显式 Win32 + Skia + HarfBuzz + Inter。
-    /// Avalonia.Win32 / Avalonia.Skia 由 Sevencat.Avalonia.Win64Aio 提供。
-    /// </summary>
-    public static AppBuilder BuildAvaloniaApp()
-        => AppBuilder.Configure<DeskApp>()
-            .UseWin32()
-            .UseSkia()
-            .With(new Win32PlatformOptions
-            {
-                RenderingMode = [Win32RenderingMode.AngleEgl],
-            })
-            .UseHarfBuzz()
-            .WithInterFont()
-            .LogToTrace();
+    public static void RequestExit()
+    {
+        Application.Current?.Lifetime?.Shutdown(0);
+    }
+}
 
-    public static int Run(string[] args) => BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);
+/// <summary>把 <see cref="DeskWindow.BuildRoot"/> 接到 AwAUI 的响应式重绘上。</summary>
+internal sealed class DeskRootComponent : Component
+{
+    private readonly DeskWindow _window;
+    private readonly State<int> _revision = new(0);
+
+    public DeskRootComponent(DeskWindow window) => _window = window;
+
+    public void Invalidate()
+    {
+        _revision.Value++;
+    }
+
+    protected override Node Build()
+    {
+        _ = _revision.Value;
+        return _window.BuildRoot();
+    }
 }

@@ -5,7 +5,10 @@
 
     目标框架用 net11.0，这样能同时：
       - 引用 Octopus.Remote / Octopus.Remote.Host（它们自己就是 net11.0）
-      - 引用 Avalonia（net10.0 资产，向 net11.0 兼容）
+      - 引用 AwAUI 0.2.19（net11.0 资产原生支持）
+
+    界面框架是 AwAUI（纯 C# 声明式节点树 + CSS 布局 + 自绘渲染器）。
+    只支持 win-x64：Render 走 Win32 窗口 + D3D11 GPU（失败时退回软件光栅）。
   -->
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
@@ -18,6 +21,11 @@
     <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
     <NoWarn>$(NoWarn);CS1591;CA1416;IL2026;IL3050;CS8618</NoWarn>
     <EnableDefaultItems>true</EnableDefaultItems>
+    <!-- 只支持 Windows x64：显式锁定平台与 RID，避免误出其它目标。 -->
+    <Platforms>x64</Platforms>
+    <PlatformTarget>x64</PlatformTarget>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>false</SelfContained>
     <!-- exe 文件本身与任务栏/资源管理器的图标：CodeBuddy 标识 + 右下角「远程」徽标。 -->
     <ApplicationIcon>Assets\app.ico</ApplicationIcon>
   </PropertyGroup>
@@ -27,22 +35,16 @@
     <EmbeddedResource Include="Assets\app.ico" LogicalName="app.ico" />
   </ItemGroup>
 
-  <!--
-    界面用 Sevencat.Avalonia.Win64Aio：这是把 Avalonia.Win32 / Avalonia.Skia / 原生依赖
-    合并成一个 win-x64 运行时的包，本身**不含** Avalonia 托管程序集，所以还要单独引用 Avalonia。
-    两者版本要一致（12.2.x），否则运行时会因为托管/原生不匹配起不来。
-  -->
+  <!-- AwAUI 元包（核心运行时 + 软件光栅 + 文本栈 + 标准控件 + Fluent 主题）。 -->
   <ItemGroup>
-    <PackageReference Include="Avalonia" Version="12.2.0" />
-    <PackageReference Include="Sevencat.Avalonia.Win64Aio" Version="12.2.0.1" />
+    <PackageReference Include="AwAUI" Version="0.2.19" />
+    <!-- Windows 平台后端：Win32 窗口 + Direct3D 11。只支持 win-x64，不引其它平台。 -->
+    <PackageReference Include="AwAUI.Desktop.Windows" Version="0.2.19" />
   </ItemGroup>
 
-  <!--
-    消息正文按 Markdown 渲染：MarkView.Avalonia 是基于 Markdig 的 Avalonia 原生控件实现。
-    版本号与 Avalonia 对齐，12.2.x 只要求 Avalonia >= 12.1.1，不会把托管层拉到和 Win64Aio 不一致的版本。
-  -->
+  <!-- 消息正文按 Markdown 解析成 AwAUI 节点树。 -->
   <ItemGroup>
-    <PackageReference Include="MarkView.Avalonia" Version="12.2.0" />
+    <PackageReference Include="Markdig" Version="1.4.1" />
   </ItemGroup>
 
   <!-- Octopus 的 host 侧：配对、安全通道、帧、方法分派都用它自己的实现。 -->
