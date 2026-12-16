@@ -66,6 +66,9 @@ public sealed class DeskSettings
     /// <summary>禁止电脑因空闲自动进入睡眠/休眠。缺省关。</summary>
     public bool PreventSleep { get; private set; }
 
+    /// <summary>每 1 分钟清空一次回收站（永久删除）。缺省关。</summary>
+    public bool EmptyRecycleBin { get; private set; }
+
     /// <summary>切换「空闲时自动继续」。</summary>
     public void SetAutoContinue(bool enabled)
     {
@@ -84,6 +87,13 @@ public sealed class DeskSettings
     public void SetPreventSleep(bool enabled)
     {
         PreventSleep = enabled;
+        Save();
+    }
+
+    /// <summary>切换「定期清空回收站」。</summary>
+    public void SetEmptyRecycleBin(bool enabled)
+    {
+        EmptyRecycleBin = enabled;
         Save();
     }
 
@@ -179,6 +189,12 @@ public sealed class DeskSettings
                 PreventSleep = preventSleep.ValueKind == JsonValueKind.True;
             }
 
+            if (root.TryGetProperty("emptyRecycleBin", out var emptyRecycleBin))
+            {
+                // 缺省 false：自动永久删除文件必须由人显式开启。
+                EmptyRecycleBin = emptyRecycleBin.ValueKind == JsonValueKind.True;
+            }
+
             string result;
 
             if (root.TryGetProperty("displayName", out var node) &&
@@ -221,7 +237,8 @@ public sealed class DeskSettings
                 autoStart = AutoStart,
                 autoContinue = AutoContinue,
                 hideReasoningFromRemote = HideReasoningFromRemote,
-                preventSleep = PreventSleep
+                preventSleep = PreventSleep,
+                emptyRecycleBin = EmptyRecycleBin
             };
 
             File.WriteAllText(_file, JsonSerializer.Serialize(payload, Json));

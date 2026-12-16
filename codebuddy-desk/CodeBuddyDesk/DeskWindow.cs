@@ -76,10 +76,13 @@ public sealed partial class DeskWindow : IDisposable
     private IDisposable? _tickTimer;
     private IDisposable? _scanTimer;
     private IDisposable? _autoTimer;
+    private IDisposable? _recycleTimer;
     private bool _started;
     private bool _disposed;
     private bool _refreshing;
     private int _autoContinueBusy;
+    private int _recycleBinBusy;
+    private bool _recycleBinFailed;
     private long _renderedRevision = -1;
 
     // ---- 界面状态（由 Refresh 同步，BuildRoot 只读这些字段） ----
@@ -136,6 +139,7 @@ public sealed partial class DeskWindow : IDisposable
             return Task.CompletedTask;
         }));
         _autoTimer = Ui.Every(5000, () => AppLog.Run("auto-continue", AutoContinueTickAsync));
+        _recycleTimer = Ui.Every(60000, () => AppLog.Run("recycle-bin", EmptyRecycleBinTickAsync));
 
         if (_settings.AutoStart) AppLog.Run("auto-start", AutoStartHostAsync);
 
@@ -155,6 +159,7 @@ public sealed partial class DeskWindow : IDisposable
             _tickTimer?.Dispose();
             _scanTimer?.Dispose();
             _autoTimer?.Dispose();
+            _recycleTimer?.Dispose();
 
             foreach (var connection in _connections.ToArray())
             {
@@ -177,5 +182,43 @@ public sealed partial class DeskWindow : IDisposable
         _tickTimer?.Dispose();
         _scanTimer?.Dispose();
         _autoTimer?.Dispose();
+        _recycleTimer?.Dispose();
+    }
+
+    private async Task EmptyRecycleBinTickAsync()
+    {
+        if (!_settings.EmptyRecycleBin)
+        {
+            _recycleBinFailed = false;
+            return;
+        }
+
+        if (Interlocked.Exchange(ref _recycleBinBusy, 1) == 1) return;
+
+        try
+        {
+            var (ok, errorCode) = await Task.Run(() =>
+            {
+                var success = RecycleBinCleaner.Empty(out var code);
+                return (success, code);
+            });
+
+            if (ok)
+            {
+                _recycleBinFailed = false;
+                return;
+            }
+
+            if (!_recycleBinFailed)
+            {
+                _recycleBinFailed = true;
+                AppLog.Error("recycle-bin",
+                    new InvalidOperationException($"清空回收站失败 hr=0x{errorCode:X8}"));
+            }
+        }
+        finally
+        {
+            Volatile.Write(ref _recycleBinBusy, 0);
+        }
     }
 }

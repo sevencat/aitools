@@ -493,6 +493,99 @@ internal static class DeskStyles
             flex-direction: column;
             min-width: 180px;
         }
+
+        .desk-settings-header {
+            display: flex;
+            flex-direction: column;
+            gap: 2px;
+            padding: 0 2px 2px 2px;
+            flex-shrink: 0;
+        }
+
+        .desk-settings-title {
+            font-size: 18px;
+            font-weight: 600;
+            color: var(--aw-text);
+            line-height: 1.3;
+        }
+
+        .desk-settings-subtitle {
+            font-size: 12px;
+            color: var(--aw-text-muted);
+        }
+
+        .desk-settings-group-title {
+            font-size: 12px;
+            font-weight: 600;
+            color: var(--aw-text-muted);
+            padding: 4px 2px 0 2px;
+        }
+
+        .desk-settings-card {
+            padding: 10px 12px;
+            border: 1px solid var(--aw-border);
+            border-radius: 8px;
+            background-color: var(--aw-surface);
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+            flex-shrink: 0;
+        }
+
+        .desk-settings-item {
+            display: flex;
+            flex-direction: row;
+            align-items: center;
+            gap: 12px;
+        }
+
+        .desk-settings-label {
+            flex: 1;
+            min-width: 0;
+            display: flex;
+            flex-direction: column;
+            gap: 2px;
+        }
+
+        .desk-settings-name {
+            font-size: 13px;
+            font-weight: 600;
+            color: var(--aw-text);
+        }
+
+        .desk-settings-desc {
+            font-size: 11px;
+            color: var(--aw-text-muted);
+            white-space: pre-wrap;
+            overflow-wrap: anywhere;
+            line-height: 1.35;
+        }
+
+        .desk-settings-toggle {
+            flex-shrink: 0;
+            min-width: 76px;
+            min-height: 26px;
+            padding: 2px 12px;
+            font-size: 12px;
+            border-radius: 999px;
+        }
+
+        .desk-settings-inline {
+            display: flex;
+            flex-direction: row;
+            align-items: center;
+            gap: 8px;
+        }
+
+        .desk-settings-footer {
+            display: flex;
+            flex-direction: row;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 8px;
+            padding-top: 2px;
+            flex-shrink: 0;
+        }
         """;
 }
 

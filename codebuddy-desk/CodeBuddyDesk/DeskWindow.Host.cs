@@ -134,35 +134,40 @@ public sealed partial class DeskWindow
 
     private void ShowMoreMenu()
     {
-        var dialog = CreateDialog("更多", 440, 520);
-        var nameBox = Ui.Input(_nameValue, text => _nameValue = text, "标识");
+        var dialog = CreateDialog("更多", 480, 660);
+        var nameBox = Ui.Input(_nameValue, text => _nameValue = text, "例如 cbd-DESKTOP-XXXX", "desk-grow");
 
-        var panel = Ui.Box("desk-dialog desk-col",
-            Ui.Txt("标识（服务器与手机端看到的名字）", "desk-bold"),
-            nameBox,
-            Ui.Row(
-                Ui.Btn("保存标识", () =>
-                {
-                    var name = _settings.Rename(nameBox.Text);
-                    nameBox.Text = name;
-                    _nameValue = name;
-                    _nameHint = $"标识已改为「{name}」（服务器与手机端会看到这个名字，改动对下一次连接生效） · {AppPaths.Description}";
-                    _renderedRevision = -1;
-                    dialog.Close();
-                    SafeRefresh();
-                    RequestInvalidate();
-                }),
-                Ui.Btn("中继设置", () =>
-                {
-                    dialog.Close();
-                    ShowRelaySettings();
-                })),
-            Ui.Row(
-                Ui.Btn("配置目录", OpenConfigDirectory),
-                Ui.Btn("退出", Ui.Shutdown)),
-            Ui.Txt("启动时自动开主机并连中继", "desk-bold"),
-            Ui.Row(
-                Ui.Btn(_settings.AutoStart ? "当前：开（点此关闭）" : "当前：关（点此开启）", () =>
+        Node ToggleCard(string title, string description, bool enabled, Action toggle) =>
+            Ui.Box("desk-settings-card",
+                Ui.Box("desk-settings-item",
+                    Ui.Box("desk-settings-label",
+                        Ui.Txt(title, "desk-settings-name"),
+                        Ui.Txt(description, "desk-settings-desc")),
+                    Ui.Btn(enabled ? "已开启" : "已关闭", toggle, "desk-settings-toggle", accent: enabled)));
+
+        var content = Ui.Box("desk-col",
+            Ui.Box("desk-settings-card",
+                Ui.Txt("设备标识", "desk-settings-name"),
+                Ui.Txt("服务器与手机端看到的名字，修改后对下一次连接生效。", "desk-settings-desc"),
+                Ui.Box("desk-settings-inline",
+                    nameBox,
+                    Ui.Btn("保存标识", () =>
+                    {
+                        var name = _settings.Rename(nameBox.Text);
+                        nameBox.Text = name;
+                        _nameValue = name;
+                        _nameHint = $"标识已改为「{name}」（服务器与手机端会看到这个名字，改动对下一次连接生效） · {AppPaths.Description}";
+                        _renderedRevision = -1;
+                        dialog.Close();
+                        SafeRefresh();
+                        RequestInvalidate();
+                    }, "desk-settings-toggle"))),
+            Ui.Txt("运行开关", "desk-settings-group-title"),
+            ToggleCard(
+                "启动时自动开主机并连中继",
+                "仅已登录或配置了访问密钥时生效，不会弹登录框；关闭后启动需手动连接。",
+                _settings.AutoStart,
+                () =>
                 {
                     _settings.SetAutoStart(!_settings.AutoStart);
                     _nameHint = _settings.AutoStart
@@ -171,11 +176,12 @@ public sealed partial class DeskWindow
                     dialog.Close();
                     SafeRefresh();
                     RequestInvalidate();
-                })),
-            Ui.Txt("自动连中继只在已登录或配置了访问密钥时生效，不会弹登录框。", "desk-muted"),
-            Ui.Txt("空闲时自动继续（bds ready 有任务就发「继续」）", "desk-bold"),
-            Ui.Row(
-                Ui.Btn(_settings.AutoContinue ? "当前：开（点此关闭）" : "当前：关（点此开启）", () =>
+                }),
+            ToggleCard(
+                "空闲时自动继续（bds ready 有任务就发「继续」）",
+                "会话空闲 20 秒且 bds ready 有任务时自动继续，每小时最多 10 次；同一批任务催 3 次无进展会自动停下。",
+                _settings.AutoContinue,
+                () =>
                 {
                     _settings.SetAutoContinue(!_settings.AutoContinue);
                     _nameHint = _settings.AutoContinue
@@ -184,11 +190,12 @@ public sealed partial class DeskWindow
                     dialog.Close();
                     SafeRefresh();
                     RequestInvalidate();
-                })),
-            Ui.Txt("同一批任务催 3 次仍无进展会自动停下，等 bds ready 变化。", "desk-muted"),
-            Ui.Txt("不向手机/中继发送详细过程（思考正文与工具调用明细）", "desk-bold"),
-            Ui.Row(
-                Ui.Btn(_settings.HideReasoningFromRemote ? "当前：开（点此关闭）" : "当前：关（点此开启）", () =>
+                }),
+            ToggleCard(
+                "不向手机/中继发送详细过程（思考正文与工具调用明细）",
+                "思考只发「深度思考（N 字）」占位摘要，工具调用明细不发送；只影响远端，桌面端仍可展开查看完整过程。",
+                _settings.HideReasoningFromRemote,
+                () =>
                 {
                     _settings.SetHideReasoningFromRemote(!_settings.HideReasoningFromRemote);
                     _nameHint = _settings.HideReasoningFromRemote
@@ -197,11 +204,12 @@ public sealed partial class DeskWindow
                     dialog.Close();
                     SafeRefresh();
                     RequestInvalidate();
-                })),
-            Ui.Txt("只影响远端显示，桌面端仍保留并可展开查看。", "desk-muted"),
-            Ui.Txt("禁止电脑进入睡眠/休眠（保持常亮待机）", "desk-bold"),
-            Ui.Row(
-                Ui.Btn(_settings.PreventSleep ? "当前：开（点此关闭）" : "当前：关（点此开启）", () =>
+                }),
+            ToggleCard(
+                "禁止电脑进入睡眠/休眠（保持常亮待机）",
+                "只阻止空闲自动睡眠/休眠，不阻止手动睡眠、合盖或关闭显示器。",
+                _settings.PreventSleep,
+                () =>
                 {
                     _settings.SetPreventSleep(!_settings.PreventSleep);
                     var applied = _settings.PreventSleep
@@ -216,8 +224,46 @@ public sealed partial class DeskWindow
                     dialog.Close();
                     SafeRefresh();
                     RequestInvalidate();
-                })),
-            Ui.Txt("只阻止空闲自动睡眠/休眠，不阻止手动睡眠、合盖或关闭显示器。", "desk-muted"),
+                }),
+            ToggleCard(
+                "定期清空回收站（每 1 分钟，永久删除）",
+                "程序运行期间每 1 分钟清空一次回收站，文件直接永久删除且无法恢复；系统不支持时详见 log.txt。",
+                _settings.EmptyRecycleBin,
+                () =>
+                {
+                    _settings.SetEmptyRecycleBin(!_settings.EmptyRecycleBin);
+                    _recycleBinFailed = false;
+                    AppLog.Info("recycle-bin", _settings.EmptyRecycleBin
+                        ? "定期清空回收站：开（每 1 分钟）"
+                        : "定期清空回收站：关");
+
+                    _nameHint = _settings.EmptyRecycleBin
+                        ? "已开启：程序运行期间每 1 分钟清空一次回收站（文件永久删除，无法恢复）"
+                        : "已关闭：不会自动清空回收站";
+                    dialog.Close();
+                    SafeRefresh();
+                    RequestInvalidate();
+                }));
+
+        var scroll = Ui.Box("desk-scroll desk-grow", content);
+        scroll.ScrollController = new ScrollController();
+
+        var panel = Ui.Box("desk-dialog desk-col",
+            Ui.Box("desk-settings-header",
+                Ui.Txt("更多设置", "desk-settings-title"),
+                Ui.Txt("这些选项只影响本机，改动立即生效。", "desk-settings-subtitle")),
+            scroll,
+            Ui.Divider(),
+            Ui.Box("desk-settings-footer",
+                Ui.Btn("中继设置", () =>
+                {
+                    dialog.Close();
+                    ShowRelaySettings();
+                }, "desk-btn-sm"),
+                Ui.Btn("配置目录", OpenConfigDirectory, "desk-btn-sm"),
+                Ui.Spacer(),
+                Ui.Btn("退出", Ui.Shutdown, "desk-btn-sm"),
+                Ui.Btn("关闭", dialog.Close, "desk-btn-sm", accent: true)),
             Ui.Txt(AppPaths.Description, "desk-muted"));
 
         ShowDialogIn(dialog, panel);

@@ -608,6 +608,36 @@ if (args.Contains("--sleepcheck"))
     return;
 }
 
+if (args.Contains("--recyclecheck"))
+{
+    // 自检：定期清空回收站开关能落盘并读回。注意不调用实际清空 API，避免自检删掉用户回收站里的文件。
+    var log = Path.Combine(AppPaths.StateDirectory, "recyclecheck.log");
+    var lines = new List<string>();
+    var temp = Path.Combine(Path.GetTempPath(), "cbd-recycle-" + Guid.NewGuid().ToString("N")[..8]);
+
+    try
+    {
+        var settings = new DeskSettings(temp);
+        lines.Add("1 defaultOff=" + !settings.EmptyRecycleBin);
+
+        settings.SetEmptyRecycleBin(true);
+        var reloaded = new DeskSettings(temp);
+        lines.Add("2 persistedOn=" + reloaded.EmptyRecycleBin);
+        lines.Add("3 hasKey=" + File.ReadAllText(Path.Combine(temp, "settings.json")).Contains("\"emptyRecycleBin\": true"));
+
+        reloaded.SetEmptyRecycleBin(false);
+        lines.Add("4 persistedOff=" + !new DeskSettings(temp).EmptyRecycleBin);
+        lines.Add("5 apiSupported=" + RecycleBinCleaner.IsSupported);
+    }
+    finally
+    {
+        try { if (Directory.Exists(temp)) Directory.Delete(temp, recursive: true); } catch (Exception) { }
+    }
+
+    File.WriteAllText(log, string.Join(Environment.NewLine, lines));
+    return;
+}
+
 if (args.Contains("--questioncheck"))
 {
     // 自检：IDE 的提问卡片能否解析（options 是纯字符串数组），以及三种形态是否都认。
