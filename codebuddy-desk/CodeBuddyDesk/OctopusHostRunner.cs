@@ -313,7 +313,6 @@ public sealed class OctopusHostRunner : IAsyncDisposable
                 {
                     // 自动启动只能无人工完成：没有登录态就安静退出，等用户自己点「连中继」。
                     RelayStatus = "未登录（点「连中继」登录后即可自动连）";
-                    AppLog.Info("relay-auto", "没有可用的登录态，跳过自动连接");
                     return;
                 }
 
@@ -394,7 +393,6 @@ public sealed class OctopusHostRunner : IAsyncDisposable
             if (autoOnly && IsNotSignedIn(error))
             {
                 RelayStatus = "未登录（点「连中继」登录一次）";
-                AppLog.Info("relay-auto", "未登录，跳过自动连接");
                 return;
             }
 
@@ -441,8 +439,7 @@ public sealed class OctopusHostRunner : IAsyncDisposable
         {
             try
             {
-                var count = await host.DisconnectDeviceAsync(deviceId).ConfigureAwait(false);
-                AppLog.Info("relay", $"已断开被移除设备的连接 {count} 个 id={deviceId}");
+                await host.DisconnectDeviceAsync(deviceId).ConfigureAwait(false);
             }
             catch (Exception error)
             {
@@ -455,14 +452,12 @@ public sealed class OctopusHostRunner : IAsyncDisposable
     private void OnRelayIdleWarning(int secondsRemaining)
     {
         SetRelayNotice("idle-warning", $"空闲 {secondsRemaining} 秒后将自动休眠");
-        AppLog.Info("relay", $"中继通知 idle-warning seconds={secondsRemaining}");
     }
 
     /// <summary>中继要求热更新：本程序没有热更新流程，记下并要求并回报失败。</summary>
     private void OnRelayHostUpdateRequested(RelayHostUpdateRequest request)
     {
         SetRelayNotice("host-update", $"中继要求热更新到 {request.Version}（本程序不支持，已忽略）");
-        AppLog.Info("relay", $"中继通知 host-update version={request.Version} url={request.DownloadUrl} size={request.Size}");
 
         var link = _relayLink;
         if (link is null) return;

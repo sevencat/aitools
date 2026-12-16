@@ -568,6 +568,46 @@ if (args.Contains("--autocontinuecheck"))
     return;
 }
 
+if (args.Contains("--sleepcheck"))
+{
+    // 自检：禁止睡眠开关能落盘并读回，且系统调用本身可执行。
+    var log = Path.Combine(AppPaths.StateDirectory, "sleepcheck.log");
+    var lines = new List<string>();
+    var temp = Path.Combine(Path.GetTempPath(), "cbd-sleep-" + Guid.NewGuid().ToString("N")[..8]);
+
+    try
+    {
+        var settings = new DeskSettings(temp);
+        lines.Add("1 defaultOff=" + !settings.PreventSleep);
+
+        settings.SetPreventSleep(true);
+        var reloaded = new DeskSettings(temp);
+        lines.Add("2 persistedOn=" + reloaded.PreventSleep);
+        lines.Add("3 hasKey=" + File.ReadAllText(Path.Combine(temp, "settings.json")).Contains("\"preventSleep\": true"));
+
+        reloaded.SetPreventSleep(false);
+        lines.Add("4 persistedOff=" + !new DeskSettings(temp).PreventSleep);
+    }
+    finally
+    {
+        try { if (Directory.Exists(temp)) Directory.Delete(temp, recursive: true); } catch (Exception) { }
+    }
+
+    try
+    {
+        var applied = PowerKeepAwake.Apply(true);
+        lines.Add("5 applyOn=" + applied + " active=" + PowerKeepAwake.IsActive);
+    }
+    finally
+    {
+        var reset = PowerKeepAwake.Apply(false);
+        lines.Add("6 applyOff=" + reset + " active=" + PowerKeepAwake.IsActive);
+    }
+
+    File.WriteAllText(log, string.Join(Environment.NewLine, lines));
+    return;
+}
+
 if (args.Contains("--questioncheck"))
 {
     // 自检：IDE 的提问卡片能否解析（options 是纯字符串数组），以及三种形态是否都认。
@@ -851,8 +891,11 @@ if (args.Contains("--identitycheck"))
 
 InstallExceptionHooks();
 
-// 消息抓包日志：把每条从 IDE 收到的消息落到 exe 同目录的 messages.log（按天滚动）。
-MessageLog.Init();
+// 详细的消息抓包默认关闭，避免持续写几十 MB 的 messages-*.log；排查时加 --messages 临时开启。
+if (args.Contains("--messages"))
+{
+    MessageLog.Init();
+}
 
 // 决定这次是否允许崩溃自动重启（自检模式、熔断状态下会拒绝）。必须在建窗口之前。
 if (!CrashGuard.OnStartup())

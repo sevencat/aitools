@@ -139,6 +139,12 @@ public sealed partial class DeskWindow : IDisposable
 
         if (_settings.AutoStart) AppLog.Run("auto-start", AutoStartHostAsync);
 
+        // 必须放在一直在的界面线程上调用，线程退出后系统会自动清掉这个状态。
+        if (_settings.PreventSleep && PowerKeepAwake.Apply(true))
+        {
+            AppLog.Info("power", "阻止系统空闲睡眠：开");
+        }
+
         SafeRefresh();
     }
 
@@ -167,6 +173,7 @@ public sealed partial class DeskWindow : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        PowerKeepAwake.Apply(false);
         _tickTimer?.Dispose();
         _scanTimer?.Dispose();
         _autoTimer?.Dispose();

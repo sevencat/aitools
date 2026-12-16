@@ -27,8 +27,7 @@ public sealed partial class DeskWindow
         if (DateTimeOffset.Now - _prunedAt > TimeSpan.FromMinutes(1))
         {
             _prunedAt = DateTimeOffset.Now;
-            var pruned = IdeInstanceScanner.PruneDead();
-            if (pruned > 0) AppLog.Info("scan", $"清理已退出实例留下的残留文件 {pruned} 个");
+            IdeInstanceScanner.PruneDead();
         }
 
         if (ReapUnresponsive())
@@ -80,7 +79,6 @@ public sealed partial class DeskWindow
             {
                 AppLog.Run("dispose-connection", async () => await stale.DisposeAsync());
                 _connections.Remove(stale);
-                AppLog.Info("scan", $"实例端点已变 pid={instance.Pid}，重新连接");
             }
 
             ConnectInstance(instance);

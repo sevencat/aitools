@@ -32,12 +32,6 @@ public sealed class IdeConnection : IAsyncDisposable
     private long _nextId;
     private Task? _loop;
 
-    /// <summary>上一次拉到的会话数；只在变化时记日志，避免每轮刷新都刷屏。</summary>
-    private int _lastListedCount = -1;
-
-    /// <summary>上一次记录过的待审批 requestId 集合，用来避免每轮 state 更新都写日志。</summary>
-    private string? _lastPendingKey;
-
     private int _refreshCount;
 
     /// <summary>
@@ -295,22 +289,10 @@ public sealed class IdeConnection : IAsyncDisposable
         // 关掉最后一个会话时列表正好是空的，提前返回就永远同步不到删除。
         Interlocked.Increment(ref _refreshCount);
 
-        // 只在数量变化时记一行：能确认「定期拉取在跑」，又不会每 5 秒刷一条日志。
-        if (_lastListedCount != conversations.Count)
-        {
-            AppLog.Info("conv-refresh", $"会话数 {_lastListedCount} -> {conversations.Count}");
-            _lastListedCount = conversations.Count;
-        }
-
         _model.SetConversations(_instance, conversations);
 
         // 只挑还没订阅的；到上限就放弃新的，绝不为此断开用户正在看的会话。
         var plan = ConversationSync.Plan(_subscribed, conversations, MaxSubscriptions, ConversationListLimit);
-
-        if (plan.Truncated)
-        {
-            AppLog.Info("conv-new", $"已有 {_subscribed.Count} 个订阅，达到 {MaxSubscriptions} 上限，新会话暂不订阅");
-        }
 
         foreach (var id in plan.Remove)
         {
@@ -332,21 +314,13 @@ public sealed class IdeConnection : IAsyncDisposable
                 }
             });
 
-            AppLog.Info("conv-close", $"会话已关闭 conv={id}，已从界面移除");
         }
 
         // 一个会话都不剩：删完就结束，不用再走订阅。
         if (conversations.Count == 0) return;
 
-        if (plan.Truncated)
-        {
-            AppLog.Info("conv-new", $"已有 {_subscribed.Count} 个订阅，达到 {MaxSubscriptions} 上限，新会话暂不订阅");
-        }
-
         foreach (var (id, title) in plan.Attach)
         {
-            AppLog.Info("conv-new", $"发现新会话 conv={id} title={title}");
-
             try
             {
                 await AttachAsync(id, cancellationToken).ConfigureAwait(false);
@@ -384,17 +358,10 @@ public sealed class IdeConnection : IAsyncDisposable
         // 附带的历史消息先灌进模型。
         if (snapshot?["snapshot"]?["messages"] is JsonArray messages)
         {
-            // 历史条数记一行就够了：attach 只给几条时，界面上就只会看到几条。
-            AppLog.Info("attach", $"conv={conversationId} history={messages.Count}");
-
             foreach (var message in messages)
             {
                 ApplyMessage(conversationId, message);
             }
-        }
-        else
-        {
-            AppLog.Info("attach", $"conv={conversationId} 没有 snapshot.messages（连接可能被拒）");
         }
 
         if (snapshot?["snapshot"]?["state"] is JsonObject state)
@@ -563,8 +530,6 @@ public sealed class IdeConnection : IAsyncDisposable
         // reset：订阅方要整体重放（IDE 判断 epoch 变了）。
         if (parameters["reset"]?.GetValue<bool>() == true)
         {
-            var replay = (parameters["ops"] as JsonArray)?.Count ?? 0;
-            AppLog.Info("reset", $"conv={conversationId} 清空后重放 ops={replay}");
             _model.ClearMessages(_instance, conversationId);
         }
 
@@ -659,30 +624,6 @@ public sealed class IdeConnection : IAsyncDisposable
 
                 pending.Add(new ApprovalSnapshot(requestId, title, options));
             }
-        }
-
-        // 审批卡片只带工具名，判断依据要从消息流里按 id 反查。
-        // 这里记一行「关联是否命中」——万一 IDE 的 requestId 与 tool.id 不同名，
-        // 看日志立刻就能发现，而不用等到界面显示空了才去猜。
-        // 只在待审批集合变化时记，否则每轮 state 更新都会刷一行。
-        if (pending.Count > 0)
-        {
-            var ids = string.Join(",", pending.Select(p => p.RequestId));
-
-            if (ids != _lastPendingKey)
-            {
-                _lastPendingKey = ids;
-
-                var known = _model.Instance(_instance).Conversations.TryGetValue(conversationId, out var convState)
-                    ? convState.ToolDetails.Count
-                    : 0;
-
-                AppLog.Info("permission", $"conv={conversationId} 待审批={pending.Count} 可关联的工具调用={known} requestIds={ids}");
-            }
-        }
-        else
-        {
-            _lastPendingKey = null;
         }
 
         _model.ApplyState(_instance, conversationId, activity, inflight, pending, ParseQuestions(state), ParseError(state["error"]));

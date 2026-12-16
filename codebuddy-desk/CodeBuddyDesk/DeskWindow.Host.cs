@@ -199,6 +199,25 @@ public sealed partial class DeskWindow
                     RequestInvalidate();
                 })),
             Ui.Txt("只影响远端显示，桌面端仍保留并可展开查看。", "desk-muted"),
+            Ui.Txt("禁止电脑进入睡眠/休眠（保持常亮待机）", "desk-bold"),
+            Ui.Row(
+                Ui.Btn(_settings.PreventSleep ? "当前：开（点此关闭）" : "当前：关（点此开启）", () =>
+                {
+                    _settings.SetPreventSleep(!_settings.PreventSleep);
+                    var applied = _settings.PreventSleep
+                        ? PowerKeepAwake.Apply(true)
+                        : PowerKeepAwake.Apply(false);
+
+                    _nameHint = _settings.PreventSleep
+                        ? applied
+                            ? "已开启：程序运行期间阻止系统因空闲自动睡眠/休眠（屏幕仍可关闭，手动睡眠或合盖不受影响）"
+                            : "开启失败：当前系统不支持或调用被拒绝，详见 log.txt"
+                        : "已关闭：系统可按电源计划自动睡眠/休眠";
+                    dialog.Close();
+                    SafeRefresh();
+                    RequestInvalidate();
+                })),
+            Ui.Txt("只阻止空闲自动睡眠/休眠，不阻止手动睡眠、合盖或关闭显示器。", "desk-muted"),
             Ui.Txt(AppPaths.Description, "desk-muted"));
 
         ShowDialogIn(dialog, panel);
@@ -335,12 +354,10 @@ public sealed partial class DeskWindow
             if (!await _host.CanAutoConnectRelayAsync())
             {
                 _relayLine = "中继：未登录（点「连中继」登录一次，之后启动会自动连）";
-                AppLog.Info("auto-start", "中继需要人工登录，未自动连接");
                 RequestInvalidate();
                 return;
             }
 
-            AppLog.Info("auto-start", "自动连接中继");
             await _host.ConnectRelayAsync(autoOnly: true);
             RequestInvalidate();
         }
@@ -408,9 +425,6 @@ public sealed partial class DeskWindow
                 await connection.PromptAsync(conversation.Id, decision.Prompt);
 
                 _autoContinue.MarkDispatched(pid, conversation.Id, ready, now);
-
-                AppLog.Info("auto-continue",
-                    $"pid={pid} conv={conversation.Id} 已发送继续指令 · {string.Join(",", ready.Select(i => i.Id))}");
 
                 _renderedRevision = -1;
                 SafeRefresh();

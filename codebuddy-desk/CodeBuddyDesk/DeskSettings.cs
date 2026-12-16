@@ -63,6 +63,9 @@ public sealed class DeskSettings
     /// </summary>
     public bool HideReasoningFromRemote { get; private set; } = true;
 
+    /// <summary>禁止电脑因空闲自动进入睡眠/休眠。缺省关。</summary>
+    public bool PreventSleep { get; private set; }
+
     /// <summary>切换「空闲时自动继续」。</summary>
     public void SetAutoContinue(bool enabled)
     {
@@ -74,6 +77,13 @@ public sealed class DeskSettings
     public void SetHideReasoningFromRemote(bool enabled)
     {
         HideReasoningFromRemote = enabled;
+        Save();
+    }
+
+    /// <summary>切换「禁止电脑进入睡眠/休眠」。</summary>
+    public void SetPreventSleep(bool enabled)
+    {
+        PreventSleep = enabled;
         Save();
     }
 
@@ -163,6 +173,12 @@ public sealed class DeskSettings
                 HideReasoningFromRemote = hideReasoning.ValueKind != JsonValueKind.False;
             }
 
+            if (root.TryGetProperty("preventSleep", out var preventSleep))
+            {
+                // 缺省 false：旧配置没有这个键时按关处理。
+                PreventSleep = preventSleep.ValueKind == JsonValueKind.True;
+            }
+
             string result;
 
             if (root.TryGetProperty("displayName", out var node) &&
@@ -204,7 +220,8 @@ public sealed class DeskSettings
                 relayAccessKey = RelayAccessKey,
                 autoStart = AutoStart,
                 autoContinue = AutoContinue,
-                hideReasoningFromRemote = HideReasoningFromRemote
+                hideReasoningFromRemote = HideReasoningFromRemote,
+                preventSleep = PreventSleep
             };
 
             File.WriteAllText(_file, JsonSerializer.Serialize(payload, Json));
