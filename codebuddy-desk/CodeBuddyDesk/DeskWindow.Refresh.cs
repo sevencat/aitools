@@ -177,9 +177,9 @@ public sealed partial class DeskWindow
                 SyncTabs(snapshot);
             }
 
-            RefreshActiveConversation(snapshot);
+            var activeChanged = RefreshActiveConversation(snapshot);
 
-            if (ChromeSignature() != chromeBefore) RequestInvalidate();
+            if (activeChanged || ChromeSignature() != chromeBefore) RequestInvalidate();
         }
         finally
         {
@@ -235,10 +235,6 @@ public sealed partial class DeskWindow
             var stale = _tabByPid[pid];
             _tabByPid.Remove(pid);
             _tabOrder.Remove(stale);
-            if (stale.Selected is { } selected && stale.Views.Remove(selected, out var view))
-            {
-                view.Component = null;
-            }
         }
 
         var ordered = new List<InstanceState>(snapshot.Instances.Count);
@@ -319,26 +315,26 @@ public sealed partial class DeskWindow
     /// <summary>
     /// 只刷新当前显示的实例 + 会话。其余会话只标脏，切过去时才加载。
     /// </summary>
-    private void RefreshActiveConversation(DeskSnapshot snapshot)
+    private bool RefreshActiveConversation(DeskSnapshot snapshot)
     {
-        if (_selectedPid is not { } pid) return;
+        if (_selectedPid is not { } pid) return false;
 
         var instance = snapshot.Instances.FirstOrDefault(i => i.Pid == pid);
-        if (instance is null || !_tabByPid.TryGetValue(pid, out var state)) return;
-        if (state.Selected is not { } conversationId) return;
+        if (instance is null || !_tabByPid.TryGetValue(pid, out var state)) return false;
+        if (state.Selected is not { } conversationId) return false;
 
         var conversation = instance.Conversations.FirstOrDefault(c => c.Id == conversationId);
-        if (conversation is null) return;
+        if (conversation is null) return false;
 
-        LoadConversation(state.Views[conversationId], conversation);
+        return LoadConversation(state.Views[conversationId], conversation);
     }
 
-    private void LoadConversation(ConversationState view, ConversationSnapshot conversation)
+    private bool LoadConversation(ConversationState view, ConversationSnapshot conversation)
     {
         var signature = ConversationSignature(conversation);
         var firstLoad = !view.Loaded || view.LoadedConversation is null;
 
-        if (!firstLoad && !view.Stale && view.Signature == signature) return;
+        if (!firstLoad && !view.Stale && view.Signature == signature) return false;
 
         view.LoadedConversation = conversation;
         view.Signature = signature;
@@ -356,9 +352,9 @@ public sealed partial class DeskWindow
             view.ApplyTries = 0;
         }
 
-        view.Component?.Invalidate();
-
         if (view.PendingScroll is not null) ScheduleScroll(view);
+
+        return true;
     }
 
     private IDisposable? _scrollPump;
@@ -497,7 +493,6 @@ public sealed partial class DeskWindow
         view.Loaded = false;
         view.Stale = true;
         view.Signature = "";
-        view.Component?.Invalidate();
 
         var snapshot = _model.Snapshot();
         var instance = snapshot.Instances.FirstOrDefault(i => i.Pid == pid);

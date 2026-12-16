@@ -59,32 +59,6 @@ public sealed partial class DeskWindow : IDisposable
         public Dictionary<string, string> FreeDraft { get; } = new(StringComparer.Ordinal);
 
         public ScrollController Scroll { get; }
-        public ConversationComponent? Component { get; set; }
-    }
-
-    /// <summary>
-    /// 会话消息区：独立组件，只有当前显示的那个会话会被挂到界面上。
-    /// 内容变化时只让它自己失效重绘，不影响整个窗口。
-    /// </summary>
-    private sealed class ConversationComponent : Component
-    {
-        private readonly DeskWindow _window;
-        private readonly ConversationState _state;
-        private readonly State<int> _revision = new(0);
-
-        public ConversationComponent(DeskWindow window, ConversationState state)
-        {
-            _window = window;
-            _state = state;
-        }
-
-        public new void Invalidate() => _revision.Value++;
-
-        protected override Node Build()
-        {
-            _ = _revision.Value;
-            return _window.BuildMessageList(_state);
-        }
     }
 
     private readonly Window _window;

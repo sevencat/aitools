@@ -1497,6 +1497,50 @@ void WireChecks(DeskWindow desk, Window awWindow, string[] args)
         };
     }
 
+    if (args.Contains("--livecheck"))
+    {
+        // 自检：真实定时刷新下，新消息应更新、关闭当前会话后内容区应切到剩余会话。
+        window.Opened += async (_, _) =>
+        {
+            var log = Path.Combine(AppPaths.StateDirectory, "livecheck.log");
+            var lines = new List<string>();
+
+            try
+            {
+                desk.InjectFakeConversationsForCheck();
+                await Task.Delay(900);
+
+                desk.SelectConversationForCheck(999999, 1);
+                await Task.Delay(700);
+                lines.Add("1. 初始: " + desk.DescribeActiveForCheck());
+
+                // 只改模型，不手动刷新，等 250ms 定时器自动更新。
+                desk.AppendFakeMessageLiveForCheck(999999, "check-b", "live-msg", "实时到达的新消息");
+                await Task.Delay(900);
+                lines.Add("2. 新消息后: " + desk.DescribeActiveForCheck());
+
+                var shot1 = desk.SaveScreenshot(Path.Combine(AppPaths.StateDirectory, "livecheck-update.png"));
+
+                // 关闭当前选中的会话，tab 和内容区都应切到剩余会话。
+                desk.RemoveFakeConversationLiveForCheck(999999, "check-b");
+                await Task.Delay(900);
+                lines.Add("3. 关闭当前会话后: " + desk.DescribeActiveForCheck());
+
+                var shot2 = desk.SaveScreenshot(Path.Combine(AppPaths.StateDirectory, "livecheck-close.png"));
+
+                File.WriteAllText(log, string.Join(Environment.NewLine, lines)
+                    + Environment.NewLine + "shot1=" + shot1 + Environment.NewLine + "shot2=" + shot2);
+            }
+            catch (Exception error)
+            {
+                AppLog.Error("livecheck", error);
+                File.WriteAllText(log, "failed: " + error);
+            }
+
+            FinishCheck();
+        };
+    }
+
     if (args.Contains("--scrollcheck"))
     {
         // 自检：自动滚到底部。三种情形都要对。
@@ -1577,6 +1621,7 @@ void WireChecks(DeskWindow desk, Window awWindow, string[] args)
                 // 1. 解析层：reasoning 必须变成 KindReasoning 且带正文。
                 var content = System.Text.Json.Nodes.JsonNode.Parse("""
                 [{"type":"reasoning","text":"第一步：先看 X30 的轴语义。LeftY 前进、LeftX 左移。"},
+                 {"type":"tool-call","tool":{"id":"tool-1","name":"Read","args":{"file_path":"F:\\proj\\dog\\Collar\\Collar.Web\\README.md"}}},
                  {"type":"text","text":"轴语义已确认。"}]
                 """)!;
 
@@ -1594,7 +1639,9 @@ void WireChecks(DeskWindow desk, Window awWindow, string[] args)
                 var keptRemote = DeskWorkspace.BuildEntries("1:remote-c", remoteConversation, hideReasoning: false);
                 var hiddenRemote = DeskWorkspace.BuildEntries("1:remote-c", remoteConversation, hideReasoning: true);
                 lines.Add($"remoteKeepsReasoning={keptRemote.FirstOrDefault()?.Text?.Contains("第一步") == true}（关掉过滤应保留）");
+                lines.Add($"remoteKeepsTool={keptRemote.FirstOrDefault()?.Text?.Contains("已读取") == true}（关掉过滤应保留工具明细）");
                 lines.Add($"remoteHidesReasoning={hiddenRemote.FirstOrDefault()?.Text?.Contains("第一步") == false && hiddenRemote.All(e => e.Text?.Contains("轴语义已确认") == true)}（打开过滤应去掉）");
+                lines.Add($"remoteHidesTool={hiddenRemote.All(e => e.Text?.Contains("已读取") != true)}（打开过滤应去掉工具明细）");
 
                 // 2. 界面层：默认折叠，点击后展开，再点收回。
                 desk.InjectFakeConversationsForCheck();

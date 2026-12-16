@@ -178,7 +178,6 @@ public sealed partial class DeskWindow
 
         var (key, _) = blocks[index];
         ToggleReasoning(view, key);
-        view.Component?.Invalidate();
         RequestInvalidate();
     }
 

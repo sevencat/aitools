@@ -227,4 +227,28 @@ public sealed partial class DeskWindow
         SafeRefresh();
         RequestInvalidate();
     }
+
+    /// <summary>实时更新自检：只改模型，不手动触发刷新，模拟真实定时器收到消息/会话关闭。</summary>
+    public void AppendFakeMessageLiveForCheck(int pid, string conversationId, string messageId, string text)
+    {
+        _model.UpsertMessage(CheckInstance(pid), conversationId, messageId, "assistant", text, false);
+    }
+
+    /// <summary>实时关闭自检：只改模型，模拟 IDE 里关掉当前会话时 tab 与内容区的真实刷新。</summary>
+    public void RemoveFakeConversationLiveForCheck(int pid, string conversationId)
+    {
+        _model.RemoveConversation(CheckInstance(pid), conversationId);
+    }
+
+    /// <summary>当前选中会话的内部状态（用于核对界面是否真的切到新会话）。</summary>
+    public string DescribeActiveForCheck()
+    {
+        if (_selectedPid is not { } pid || !_tabByPid.TryGetValue(pid, out var state)) return "pid=none";
+        var selected = state.Selected;
+        var loaded = selected is not null && state.Views.TryGetValue(selected, out var view)
+            ? view.LoadedConversation
+            : null;
+        var last = loaded?.Messages.LastOrDefault();
+        return $"pid={pid} selected={selected} loaded={loaded?.Id} messages={loaded?.Messages.Count} last={last?.Id}:{last?.Text}";
+    }
 }

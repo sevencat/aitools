@@ -133,12 +133,8 @@ public sealed partial class DeskWindow
                 Ui.Txt(conversation.Error ?? "该会话出错了", "desk-text")));
         }
 
-        // 消息区：只挂当前显示的这个会话组件，隐藏会话不参与渲染。
-        // AwAUI 要求每次 Build 都创建新的组件对象，不能复用旧实例。
-        var conversationView = new ConversationComponent(this, view);
-        view.Component = conversationView;
-
-        var scrollContent = Ui.Box("desk-message-list", conversationView);
+        // 消息区直接随根节点重建，确保切换/关闭会话和新消息都能立刻反映到界面。
+        var scrollContent = Ui.Box("desk-message-list", BuildMessageList(view));
         var scroll = Ui.Box("desk-scroll desk-grow", scrollContent);
         scroll.ScrollController = view.Scroll;
         body.Add(scroll);

@@ -99,7 +99,7 @@ public sealed partial class DeskWindow
         var toggle = Ui.Btn(ToggleText(part.Text.Length, expanded), () =>
         {
             ToggleReasoning(view, key);
-            view.Component?.Invalidate();
+            RequestInvalidate();
         }, "desk-btn-link desk-reasoning-toggle");
 
         var bodyText = expanded ? part.Text : Shorten(part.Text, ReasoningPreviewLines * 120);
@@ -205,7 +205,7 @@ public sealed partial class DeskWindow
                     buttons.Add(Ui.Btn(checkedText, () =>
                     {
                         if (!chosen.Remove(option)) chosen.Add(option);
-                        view.Component?.Invalidate();
+                        RequestInvalidate();
                     }));
                 }
 

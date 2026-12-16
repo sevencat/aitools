@@ -635,21 +635,25 @@ public sealed class DeskWorkspace : IHostWorkspace
         IsStreaming = message.Streaming
     };
 
-    /// <summary>消息是否只剩思考片段——打开过滤时这种消息完全不需要发给远端。</summary>
+    /// <summary>打开过滤时，思考与工具调用明细都属于不需要转发给远端的过程内容。</summary>
+    internal static bool IsHiddenRemotePart(MessagePart part) =>
+        part.Kind is MessagePart.KindReasoning or MessagePart.KindThinking or MessagePart.KindTool;
+
+    /// <summary>消息是否只剩被隐藏的过程片段——这种消息完全不需要发给远端。</summary>
     internal static bool ShouldHideMessage(MessageSnapshot message, bool hideReasoning) =>
         hideReasoning
         && message.Parts is { Count: > 0 } parts
-        && parts.All(part => part.Kind == MessagePart.KindReasoning);
+        && parts.All(IsHiddenRemotePart);
 
     /// <summary>
-    /// 远端显示的文本。打开「不发送深度思考」时从分片重建正文，
-    /// 去掉 <see cref="MessagePart.KindReasoning"/>，其余内容和桌面端一致。
+    /// 远端显示的文本。打开过滤时从分片重建正文，去掉思考和工具调用明细，
+    /// 只保留真正对用户说的话，桌面本地仍可查看完整过程。
     /// </summary>
     internal static string RemoteText(MessageSnapshot message, bool hideReasoning)
     {
         if (!hideReasoning || message.Parts is not { Count: > 0 } parts) return message.Text;
 
-        var kept = parts.Where(part => part.Kind != MessagePart.KindReasoning).ToList();
+        var kept = parts.Where(part => !IsHiddenRemotePart(part)).ToList();
         return kept.Count == 0 ? "" : MessageParts.Flatten(kept);
     }
 
