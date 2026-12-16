@@ -186,14 +186,14 @@ public sealed partial class DeskWindow
                     RequestInvalidate();
                 })),
             Ui.Txt("同一批任务催 3 次仍无进展会自动停下，等 bds ready 变化。", "desk-muted"),
-            Ui.Txt("不向手机/中继发送详细过程（思考与工具调用明细）", "desk-bold"),
+            Ui.Txt("不向手机/中继发送详细过程（思考正文与工具调用明细）", "desk-bold"),
             Ui.Row(
                 Ui.Btn(_settings.HideReasoningFromRemote ? "当前：开（点此关闭）" : "当前：关（点此开启）", () =>
                 {
                     _settings.SetHideReasoningFromRemote(!_settings.HideReasoningFromRemote);
                     _nameHint = _settings.HideReasoningFromRemote
-                        ? "已开启：发送给手机/中继时会去掉深度思考和工具调用明细，桌面本地仍可查看"
-                        : "已关闭：深度思考和工具调用明细会随会话一起发送到手机/中继";
+                        ? "已开启：思考只发「深度思考（N 字）」占位摘要，工具调用明细不发送；桌面本地仍可查看完整过程"
+                        : "已关闭：思考正文和工具调用明细会随会话一起发送到手机/中继";
                     dialog.Close();
                     SafeRefresh();
                     RequestInvalidate();

@@ -635,25 +635,48 @@ public sealed class DeskWorkspace : IHostWorkspace
         IsStreaming = message.Streaming
     };
 
-    /// <summary>打开过滤时，思考与工具调用明细都属于不需要转发给远端的过程内容。</summary>
-    internal static bool IsHiddenRemotePart(MessagePart part) =>
-        part.Kind is MessagePart.KindReasoning or MessagePart.KindThinking or MessagePart.KindTool;
-
-    /// <summary>消息是否只剩被隐藏的过程片段——这种消息完全不需要发给远端。</summary>
+    /// <summary>打开过滤时，只有工具调用明细完全不转发；思考仍会转发一行折叠占位摘要。</summary>
     internal static bool ShouldHideMessage(MessageSnapshot message, bool hideReasoning) =>
         hideReasoning
         && message.Parts is { Count: > 0 } parts
-        && parts.All(IsHiddenRemotePart);
+        && parts.All(part => part.Kind == MessagePart.KindTool);
+
+    /// <summary>思考正文在远端只保留一行长度摘要，不发送具体内容。</summary>
+    internal static string ReasoningPlaceholder(MessagePart part) =>
+        $"深度思考（{part.Text.Length} 字）";
 
     /// <summary>
-    /// 远端显示的文本。打开过滤时从分片重建正文，去掉思考和工具调用明细，
-    /// 只保留真正对用户说的话，桌面本地仍可查看完整过程。
+    /// 远端显示的文本。打开过滤时从分片重建正文：去掉工具调用明细，
+    /// 思考压成「深度思考（N 字）」占位摘要，只保留真正对用户说的话。
+    /// 桌面本地仍可展开查看完整思考与工具过程。
     /// </summary>
     internal static string RemoteText(MessageSnapshot message, bool hideReasoning)
     {
         if (!hideReasoning || message.Parts is not { Count: > 0 } parts) return message.Text;
 
-        var kept = parts.Where(part => !IsHiddenRemotePart(part)).ToList();
+        var kept = new List<MessagePart>(parts.Count);
+
+        foreach (var part in parts)
+        {
+            switch (part.Kind)
+            {
+                case MessagePart.KindReasoning:
+                    kept.Add(new MessagePart(MessagePart.KindText, ReasoningPlaceholder(part)));
+                    break;
+
+                case MessagePart.KindThinking:
+                    kept.Add(new MessagePart(MessagePart.KindText, part.Text));
+                    break;
+
+                case MessagePart.KindTool:
+                    break;
+
+                default:
+                    kept.Add(part);
+                    break;
+            }
+        }
+
         return kept.Count == 0 ? "" : MessageParts.Flatten(kept);
     }
 

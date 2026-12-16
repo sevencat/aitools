@@ -1640,8 +1640,21 @@ void WireChecks(DeskWindow desk, Window awWindow, string[] args)
                 var hiddenRemote = DeskWorkspace.BuildEntries("1:remote-c", remoteConversation, hideReasoning: true);
                 lines.Add($"remoteKeepsReasoning={keptRemote.FirstOrDefault()?.Text?.Contains("第一步") == true}（关掉过滤应保留）");
                 lines.Add($"remoteKeepsTool={keptRemote.FirstOrDefault()?.Text?.Contains("已读取") == true}（关掉过滤应保留工具明细）");
-                lines.Add($"remoteHidesReasoning={hiddenRemote.FirstOrDefault()?.Text?.Contains("第一步") == false && hiddenRemote.All(e => e.Text?.Contains("轴语义已确认") == true)}（打开过滤应去掉）");
+                lines.Add($"remoteHidesReasoning={hiddenRemote.FirstOrDefault()?.Text?.Contains("第一步") == false && hiddenRemote.All(e => e.Text?.Contains("轴语义已确认") == true)}（打开过滤应去掉正文）");
+                lines.Add($"remoteShowsReasoningPlaceholder={hiddenRemote.FirstOrDefault()?.Text?.Contains("深度思考（") == true && hiddenRemote.All(e => e.Text?.Contains("字）") == true)}（打开过滤应保留占位摘要）");
                 lines.Add($"remoteHidesTool={hiddenRemote.All(e => e.Text?.Contains("已读取") != true)}（打开过滤应去掉工具明细）");
+
+                // 只有思考+工具、没有正文的消息：过滤后仍应保留占位摘要，不能整条消失。
+                var onlyReasoningParts = MessageParts.Parse(System.Text.Json.Nodes.JsonNode.Parse("""
+                [{"type":"reasoning","text":"只思考没有正文"},
+                 {"type":"tool-call","tool":{"id":"tool-2","name":"Read","args":{"file_path":"a.cs"}}}]
+                """)!)!;
+                var onlyReasoningMessage = new MessageSnapshot(
+                    "remote-2", "assistant", MessageParts.Flatten(onlyReasoningParts), false, false, onlyReasoningParts);
+                var onlyReasoningConversation = new ConversationSnapshot("remote-c2", "t", "idle", false, [onlyReasoningMessage], [], []);
+                var onlyReasoningEntries = DeskWorkspace.BuildEntries("1:remote-c2", onlyReasoningConversation, hideReasoning: true);
+                lines.Add($"remoteKeepsOnlyReasoningPlaceholder={onlyReasoningEntries.Count == 1 && onlyReasoningEntries[0].Text?.Contains("深度思考（") == true}");
+                lines.Add($"remoteOnlyReasoningText=\"{onlyReasoningEntries.FirstOrDefault()?.Text}\"");
 
                 // 2. 界面层：默认折叠，点击后展开，再点收回。
                 desk.InjectFakeConversationsForCheck();
