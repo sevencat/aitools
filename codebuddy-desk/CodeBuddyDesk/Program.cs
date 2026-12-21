@@ -494,6 +494,7 @@ if (args.Contains("--autocontinuecheck"))
     var prompt = engine.Evaluate(1, conv, true, "assistant", issues, t.AddSeconds(25));
     lines.Add($"3 idleEnough=> shouldPrompt={prompt.ShouldPrompt}");
     lines.Add("     prompt=" + prompt.Prompt);
+    lines.Add("     promptFixed=" + (prompt.Prompt == AutoContinueEngine.ContinuationPrompt));
 
     engine.MarkDispatched(1, conv, issues, t.AddSeconds(25));
 

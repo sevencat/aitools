@@ -1,5 +1,3 @@
-using System.Text;
-
 namespace CodeBuddyDesk;
 
 /// <summary>一次「要不要催 agent 继续」的判断结果。</summary>
@@ -23,6 +21,10 @@ public sealed record AutoContinueDecision(bool ShouldPrompt, string Reason, stri
 /// </summary>
 public sealed class AutoContinueEngine
 {
+    /// <summary>自动继续时发送固定文案，不附带任务数量、ID 或标题。</summary>
+    public const string ContinuationPrompt =
+        "继续，按项目规则挑最高优先级的认领并推进；完成后用 bds close 关掉，再检查 bds ready。";
+
     public TimeSpan IdleBefore { get; init; } = TimeSpan.FromSeconds(20);
     public TimeSpan MinGap { get; init; } = TimeSpan.FromSeconds(45);
     public int MaxPerHour { get; init; } = 10;
@@ -116,7 +118,7 @@ public sealed class AutoContinueEngine
                     $"同一批任务已催 {state.Repeats} 次仍无进展，暂停（等 bds ready 变化）"));
             }
 
-            return Remember(new AutoContinueDecision(true, $"bds ready 有 {ready.Count} 个任务", BuildPrompt(ready)));
+            return Remember(new AutoContinueDecision(true, $"bds ready 有 {ready.Count} 个任务", ContinuationPrompt));
         }
     }
 
@@ -181,24 +183,6 @@ public sealed class AutoContinueEngine
 
     private static string Signature(IReadOnlyList<BeadsIssue> ready) =>
         string.Join(",", ready.Select(i => i.Id).OrderBy(id => id, StringComparer.Ordinal));
-
-    private static string BuildPrompt(IReadOnlyList<BeadsIssue> ready)
-    {
-        var builder = new StringBuilder();
-        builder.Append("继续：bds ready 里还有 ").Append(ready.Count).Append(" 个可认领的任务");
-
-        var shown = ready.Take(3).Select(i => $"{i.Id}（{Trim(i.Title, 34)}）").ToList();
-        builder.Append("：").Append(string.Join("；", shown));
-
-        if (ready.Count > shown.Count) builder.Append(" 等");
-
-        builder.Append("。按项目规则挑最高优先级的认领并推进；完成后用 bds close 关掉，再检查 bds ready。");
-
-        return builder.ToString();
-    }
-
-    private static string Trim(string text, int max) =>
-        text.Length <= max ? text : text[..max] + "…";
 
     private static int Seconds(TimeSpan span) => (int)Math.Round(span.TotalSeconds);
 }
