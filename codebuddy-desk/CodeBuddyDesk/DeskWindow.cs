@@ -66,6 +66,7 @@ public sealed partial class DeskWindow : IDisposable
 
     private readonly DeskModel _model = new();
     private readonly DeskSettings _settings;
+    private readonly SessionSettingsStore _sessionSettings;
     private readonly OctopusHostRunner _host;
     private readonly AutoContinueEngine _autoContinue = new();
 
@@ -111,6 +112,7 @@ public sealed partial class DeskWindow : IDisposable
     {
         _window = window;
         _settings = new DeskSettings(AppPaths.StateDirectory);
+        _sessionSettings = new SessionSettingsStore(AppPaths.StateDirectory);
         _nameValue = _settings.DisplayName;
         _nameHint = AppPaths.IsFallback ? AppPaths.Description : "配置在本程序目录";
 
@@ -131,6 +133,7 @@ public sealed partial class DeskWindow : IDisposable
         _started = true;
 
         SyncInstances();
+        AppLog.Run("session-settings", () => _sessionSettings.LoadAsync());
 
         _tickTimer = Ui.Every(250, SafeRefresh);
         _scanTimer = Ui.Every(3000, () => AppLog.Run("scan", () =>
@@ -160,6 +163,7 @@ public sealed partial class DeskWindow : IDisposable
             _scanTimer?.Dispose();
             _autoTimer?.Dispose();
             _recycleTimer?.Dispose();
+            _sessionSettings.Dispose();
 
             foreach (var connection in _connections.ToArray())
             {
@@ -183,6 +187,7 @@ public sealed partial class DeskWindow : IDisposable
         _scanTimer?.Dispose();
         _autoTimer?.Dispose();
         _recycleTimer?.Dispose();
+        _sessionSettings.Dispose();
     }
 
     private async Task EmptyRecycleBinTickAsync()

@@ -514,11 +514,31 @@ internal static class DeskStyles
             color: var(--aw-text-muted);
         }
 
+        .desk-settings-group {
+            display: flex;
+            flex-direction: column;
+            gap: 2px;
+            padding: 6px 2px 0 2px;
+            flex-shrink: 0;
+        }
+
         .desk-settings-group-title {
             font-size: 12px;
             font-weight: 600;
             color: var(--aw-text-muted);
-            padding: 4px 2px 0 2px;
+        }
+
+        .desk-settings-grid {
+            display: flex;
+            flex-direction: row;
+            flex-wrap: wrap;
+            align-items: stretch;
+            gap: 10px;
+        }
+
+        .desk-settings-grid > .desk-settings-card {
+            flex: 1 1 400px;
+            min-width: 380px;
         }
 
         .desk-settings-card {

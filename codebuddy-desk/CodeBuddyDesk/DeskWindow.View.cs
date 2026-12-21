@@ -29,7 +29,7 @@ public sealed partial class DeskWindow
             Ui.Btn(_relayButtonText, () => AppLog.Run("relay", ConnectRelayAsync), "desk-tool-btn"),
             Ui.Btn("扫码配对", () => AppLog.Run("show-qr", ShowQrDialogAsync), "desk-tool-btn"),
             Ui.Btn("刷新", RefreshInstances, "desk-tool-btn"),
-            Ui.Btn("更多", ShowMoreMenu, "desk-tool-btn"),
+            Ui.Btn("设置", ShowMoreMenu, "desk-tool-btn"),
             Ui.Spacer(),
             Ui.Box("desk-toolbar-meta",
                 Ui.Txt(_status, "desk-toolbar-meta-text"),

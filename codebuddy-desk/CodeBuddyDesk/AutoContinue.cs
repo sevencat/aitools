@@ -26,6 +26,10 @@ public sealed class AutoContinueEngine
         "继续，按项目规则挑最高优先级的认领并推进；完成后用 bds close 关掉，再检查 bds ready。";
 
     public TimeSpan IdleBefore { get; init; } = TimeSpan.FromSeconds(20);
+
+    /// <summary>即便已经空闲，也要离最后一条消息至少这么久才催，避免刚说完就又发一句。</summary>
+    public TimeSpan MinSilenceAfterMessage { get; init; } = TimeSpan.FromSeconds(10);
+
     public TimeSpan MinGap { get; init; } = TimeSpan.FromSeconds(45);
     public int MaxPerHour { get; init; } = 10;
     public int MaxRepeatsSameSignature { get; init; } = 3;
@@ -56,7 +60,8 @@ public sealed class AutoContinueEngine
         bool idle,
         string? lastMessageRole,
         IReadOnlyList<BeadsIssue> ready,
-        DateTimeOffset now)
+        DateTimeOffset now,
+        DateTimeOffset? lastMessageAt = null)
     {
         lock (_gate)
         {
@@ -81,6 +86,13 @@ public sealed class AutoContinueEngine
             if (now - state.IdleSince < IdleBefore)
             {
                 return Remember(AutoContinueDecision.Skip($"空闲 {Seconds(now - state.IdleSince!.Value)}s，未到 {Seconds(IdleBefore)}s"));
+            }
+
+            if (lastMessageAt is { } messageAt && messageAt != default &&
+                now - messageAt < MinSilenceAfterMessage)
+            {
+                return Remember(AutoContinueDecision.Skip(
+                    $"距最后一条消息 {Seconds(now - messageAt)}s，未到 {Seconds(MinSilenceAfterMessage)}s"));
             }
 
             // 最后一条是用户消息 = 上一句还没被回答，这时再发只会排队堆积。

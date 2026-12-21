@@ -546,6 +546,13 @@ if (args.Contains("--autocontinuecheck"))
     noReady.Evaluate(4, "c4", true, "assistant", [], t);
     lines.Add("11 noReady=" + noReady.Evaluate(4, "c4", true, "assistant", [], t.AddSeconds(60)).Reason);
 
+    var freshMessage = new AutoContinueEngine();
+    freshMessage.Evaluate(5, "c5", true, "assistant", issues, t);
+    lines.Add("15 recentMessage=" + freshMessage.Evaluate(
+        5, "c5", true, "assistant", issues, t.AddSeconds(25), t.AddSeconds(20)).Reason);
+    lines.Add("16 oldMessage=" + freshMessage.Evaluate(
+        5, "c5", true, "assistant", issues, t.AddSeconds(50), t.AddSeconds(20)).ShouldPrompt);
+
     // 设置往返：开关必须能落盘并读回，否则重启就丢。
     var temp = Path.Combine(Path.GetTempPath(), "cbd-autocont-" + Guid.NewGuid().ToString("N")[..8]);
 
@@ -629,6 +636,49 @@ if (args.Contains("--recyclecheck"))
         reloaded.SetEmptyRecycleBin(false);
         lines.Add("4 persistedOff=" + !new DeskSettings(temp).EmptyRecycleBin);
         lines.Add("5 apiSupported=" + RecycleBinCleaner.IsSupported);
+    }
+    finally
+    {
+        try { if (Directory.Exists(temp)) Directory.Delete(temp, recursive: true); } catch (Exception) { }
+    }
+
+    File.WriteAllText(log, string.Join(Environment.NewLine, lines));
+    return;
+}
+
+if (args.Contains("--blitecheck"))
+{
+    // 自检：BLite 会话设置表能写入、重新打开后读回，且同一项目目录的会话键一致。
+    var log = Path.Combine(AppPaths.StateDirectory, "blitecheck.log");
+    var lines = new List<string>();
+    var temp = Path.Combine(Path.GetTempPath(), "cbd-blite-" + Guid.NewGuid().ToString("N")[..8]);
+
+    try
+    {
+        var key = SessionKeys.For(@"F:\work\demo", 1234);
+
+        using (var store = new SessionSettingsStore(temp))
+        {
+            lines.Add("1 defaultOff=" + !store.GetBool(key, SessionSettingKeys.AutoContinue, false));
+            store.SetBoolAsync(key, SessionSettingKeys.AutoContinue, true).GetAwaiter().GetResult();
+            lines.Add("2 cachedOn=" + store.GetBool(key, SessionSettingKeys.AutoContinue, false));
+        }
+
+        using (var store = new SessionSettingsStore(temp))
+        {
+            store.LoadAsync().GetAwaiter().GetResult();
+            lines.Add("3 persistedOn=" + store.GetBool(key, SessionSettingKeys.AutoContinue, false));
+            store.SetBoolAsync(key, SessionSettingKeys.AutoContinue, false).GetAwaiter().GetResult();
+        }
+
+        using (var store = new SessionSettingsStore(temp))
+        {
+            store.LoadAsync().GetAwaiter().GetResult();
+            lines.Add("4 persistedOff=" + !store.GetBool(key, SessionSettingKeys.AutoContinue, true));
+        }
+
+        lines.Add("5 sameSession=" + (SessionKeys.For(@"F:\work\demo", 9999) == key));
+        lines.Add("6 dbFile=" + File.Exists(Path.Combine(temp, "session-settings.blite")));
     }
     finally
     {

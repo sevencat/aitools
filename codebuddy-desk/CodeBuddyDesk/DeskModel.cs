@@ -119,6 +119,8 @@ public sealed class DeskModel
 
     public void UpsertMessage(IdeInstance instance, string conversationId, string messageId, string role, string text, bool streaming, IReadOnlyList<MessagePart>? parts = null, IReadOnlyDictionary<string, string>? toolDetails = null)
     {
+        var now = DateTimeOffset.Now;
+
         lock (_gate)
         {
             var conversation = GetConversation(instance, conversationId);
@@ -138,6 +140,7 @@ public sealed class DeskModel
                 existing.Text = text;
                 existing.Streaming = streaming;
                 existing.IsTool = role == "tool";
+                existing.UpdatedAt = now;
                 existing.Parts.Clear();
                 existing.Parts.AddRange(parts);
             }
@@ -152,7 +155,8 @@ public sealed class DeskModel
 
                     // 时间记首次出现：之后同一条消息的流式更新不再刷新它，
                     // 否则「输出中」的助手消息会一直显示成当前时间。
-                    At = DateTimeOffset.Now
+                    At = now,
+                    UpdatedAt = now
                 };
 
                 state.Parts.AddRange(parts);
@@ -291,7 +295,7 @@ public sealed class DeskModel
                         if (!conversation.Messages.TryGetValue(id, out var message)) continue;
                         messages.Add(new MessageSnapshot(
                             message.Id, message.Role, message.Text, message.Streaming, message.IsTool,
-                            [.. message.Parts], message.At));
+                            [.. message.Parts], message.At, message.UpdatedAt));
                     }
 
                     // 审批项补上「到底要做什么」：按 requestId 反查工具调用的完整参数。
@@ -404,6 +408,9 @@ public sealed class DeskModel
 
         /// <summary>这条消息第一次出现的时间（本地时区），界面标题行右侧用它显示时刻。</summary>
         public DateTimeOffset At { get; set; }
+
+        /// <summary>这条消息最后一次变化的时间，自动继续用它判断是否刚发生过消息活动。</summary>
+        public DateTimeOffset UpdatedAt { get; set; }
 
         public List<MessagePart> Parts { get; } = [];
     }

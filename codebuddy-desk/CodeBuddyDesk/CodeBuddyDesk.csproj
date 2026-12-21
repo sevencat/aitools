@@ -41,6 +41,8 @@
     <PackageReference Include="AwAUI.Arc.Markdown" Version="0.1.17" />
     <!-- Windows 平台后端：Win32 窗口 + Direct3D 11。只支持 win-x64，不引其它平台。 -->
     <PackageReference Include="AwAUI.Desktop.Windows" Version="0.2.26" />
+    <!-- 按会话保存的设置（例如每个项目会话是否自动继续），本地嵌入式文档数据库。 -->
+    <PackageReference Include="BLite" Version="5.4.1" />
   </ItemGroup>
 
   <!-- Octopus 的 host 侧：配对、安全通道、帧、方法分派都用它自己的实现。 -->

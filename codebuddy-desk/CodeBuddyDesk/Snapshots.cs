@@ -27,7 +27,8 @@ public sealed record MessageSnapshot(
     bool Streaming,
     bool IsTool = false,
     IReadOnlyList<MessagePart>? Parts = null,
-    DateTimeOffset At = default)
+    DateTimeOffset At = default,
+    DateTimeOffset UpdatedAt = default)
 {
     /// <summary>界面按片段渲染；没有分片（或旧数据）时退回整段文本。</summary>
     public IReadOnlyList<MessagePart> Segments => Parts is { Count: > 0 } parts

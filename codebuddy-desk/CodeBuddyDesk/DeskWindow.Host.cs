@@ -134,8 +134,8 @@ public sealed partial class DeskWindow
 
     private void ShowMoreMenu()
     {
-        var dialog = CreateDialog("更多", 480, 660);
-        var nameBox = Ui.Input(_nameValue, text => _nameValue = text, "例如 cbd-DESKTOP-XXXX", "desk-grow");
+        var dialog = CreateDialog("设置", 900, 700);
+        FuncComponent? panel = null;
 
         Node ToggleCard(string title, string description, bool enabled, Action toggle) =>
             Ui.Box("desk-settings-card",
@@ -145,127 +145,162 @@ public sealed partial class DeskWindow
                         Ui.Txt(description, "desk-settings-desc")),
                     Ui.Btn(enabled ? "已开启" : "已关闭", toggle, "desk-settings-toggle", accent: enabled)));
 
-        var content = Ui.Box("desk-col",
-            Ui.Box("desk-settings-card",
-                Ui.Txt("设备标识", "desk-settings-name"),
-                Ui.Txt("服务器与手机端看到的名字，修改后对下一次连接生效。", "desk-settings-desc"),
-                Ui.Box("desk-settings-inline",
-                    nameBox,
-                    Ui.Btn("保存标识", () =>
+        void Apply(Action body)
+        {
+            body();
+            SafeRefresh();
+            RequestInvalidate();
+            panel?.Invalidate();
+        }
+
+        Node BuildPanel()
+        {
+            var nameBox = Ui.Input(_nameValue, text => _nameValue = text, "例如 cbd-DESKTOP-XXXX", "desk-grow");
+
+            var sessionCards = new List<Node?>();
+            var instances = _model.Snapshot().Instances;
+
+            foreach (var instance in instances)
+            {
+                var sessionKey = SessionKeys.For(instance);
+                var key = sessionKey;
+                var enabled = _sessionSettings.GetBool(key, SessionSettingKeys.AutoContinue, _settings.AutoContinue);
+                var scope = string.IsNullOrWhiteSpace(instance.Cwd)
+                    ? "未读到项目目录，按 pid 保存"
+                    : instance.Cwd + " · 该目录下所有对话共用";
+
+                sessionCards.Add(ToggleCard(
+                    instance.Label + " · 自动继续",
+                    scope,
+                    enabled,
+                    () => Apply(() =>
                     {
-                        var name = _settings.Rename(nameBox.Text);
-                        nameBox.Text = name;
-                        _nameValue = name;
-                        _nameHint = $"标识已改为「{name}」（服务器与手机端会看到这个名字，改动对下一次连接生效） · {AppPaths.Description}";
-                        _renderedRevision = -1;
-                        dialog.Close();
-                        SafeRefresh();
-                        RequestInvalidate();
-                    }, "desk-settings-toggle"))),
-            Ui.Txt("运行开关", "desk-settings-group-title"),
-            ToggleCard(
-                "启动时自动开主机并连中继",
-                "仅已登录或配置了访问密钥时生效，不会弹登录框；关闭后启动需手动连接。",
-                _settings.AutoStart,
-                () =>
-                {
-                    _settings.SetAutoStart(!_settings.AutoStart);
-                    _nameHint = _settings.AutoStart
-                        ? "已开启：下次启动自动开主机并连中继"
-                        : "已关闭：启动后需手动点「启动主机」与「连中继」";
-                    dialog.Close();
-                    SafeRefresh();
-                    RequestInvalidate();
-                }),
-            ToggleCard(
-                "空闲时自动继续（bds ready 有任务就发「继续」）",
-                "会话空闲 20 秒且 bds ready 有任务时自动继续，每小时最多 10 次；同一批任务催 3 次无进展会自动停下。",
-                _settings.AutoContinue,
-                () =>
-                {
-                    _settings.SetAutoContinue(!_settings.AutoContinue);
-                    _nameHint = _settings.AutoContinue
-                        ? "已开启：会话空闲 20 秒且 bds ready 有任务时会自动继续（每小时最多 10 次）"
-                        : "已关闭：不会自动给 agent 发指令";
-                    dialog.Close();
-                    SafeRefresh();
-                    RequestInvalidate();
-                }),
-            ToggleCard(
-                "不向手机/中继发送详细过程（思考正文与工具调用明细）",
-                "思考只发「深度思考（N 字）」占位摘要，工具调用明细不发送；只影响远端，桌面端仍可展开查看完整过程。",
-                _settings.HideReasoningFromRemote,
-                () =>
-                {
-                    _settings.SetHideReasoningFromRemote(!_settings.HideReasoningFromRemote);
-                    _nameHint = _settings.HideReasoningFromRemote
-                        ? "已开启：思考只发「深度思考（N 字）」占位摘要，工具调用明细不发送；桌面本地仍可查看完整过程"
-                        : "已关闭：思考正文和工具调用明细会随会话一起发送到手机/中继";
-                    dialog.Close();
-                    SafeRefresh();
-                    RequestInvalidate();
-                }),
-            ToggleCard(
-                "禁止电脑进入睡眠/休眠（保持常亮待机）",
-                "只阻止空闲自动睡眠/休眠，不阻止手动睡眠、合盖或关闭显示器。",
-                _settings.PreventSleep,
-                () =>
-                {
-                    _settings.SetPreventSleep(!_settings.PreventSleep);
-                    var applied = _settings.PreventSleep
-                        ? PowerKeepAwake.Apply(true)
-                        : PowerKeepAwake.Apply(false);
+                        var next = !_sessionSettings.GetBool(key, SessionSettingKeys.AutoContinue, _settings.AutoContinue);
+                        AppLog.Run("session-settings",
+                            () => _sessionSettings.SetBoolAsync(key, SessionSettingKeys.AutoContinue, next));
+                        _nameHint = next
+                            ? $"已开启「{instance.Label}」的自动继续（该会话下的所有对话共用）"
+                            : $"已关闭「{instance.Label}」的自动继续";
+                    })));
+            }
 
-                    _nameHint = _settings.PreventSleep
-                        ? applied
-                            ? "已开启：程序运行期间阻止系统因空闲自动睡眠/休眠（屏幕仍可关闭，手动睡眠或合盖不受影响）"
-                            : "开启失败：当前系统不支持或调用被拒绝，详见 log.txt"
-                        : "已关闭：系统可按电源计划自动睡眠/休眠";
-                    dialog.Close();
-                    SafeRefresh();
-                    RequestInvalidate();
-                }),
-            ToggleCard(
-                "定期清空回收站（每 1 分钟，永久删除）",
-                "程序运行期间每 1 分钟清空一次回收站，文件直接永久删除且无法恢复；系统不支持时详见 log.txt。",
-                _settings.EmptyRecycleBin,
-                () =>
-                {
-                    _settings.SetEmptyRecycleBin(!_settings.EmptyRecycleBin);
-                    _recycleBinFailed = false;
-                    AppLog.Info("recycle-bin", _settings.EmptyRecycleBin
-                        ? "定期清空回收站：开（每 1 分钟）"
-                        : "定期清空回收站：关");
+            if (sessionCards.Count == 0)
+            {
+                sessionCards.Add(Ui.Txt("当前没有检测到的 IDE 会话。", "desk-settings-desc"));
+            }
 
-                    _nameHint = _settings.EmptyRecycleBin
-                        ? "已开启：程序运行期间每 1 分钟清空一次回收站（文件永久删除，无法恢复）"
-                        : "已关闭：不会自动清空回收站";
-                    dialog.Close();
-                    SafeRefresh();
-                    RequestInvalidate();
-                }));
+            var globalCards = new List<Node?>
+            {
+                ToggleCard(
+                    "自动继续默认值（全局，bds ready 有任务就发「继续」）",
+                    "这是没有单独设置过的会话采用的默认值；可在下面按会话覆盖。",
+                    _settings.AutoContinue,
+                    () => Apply(() =>
+                    {
+                        _settings.SetAutoContinue(!_settings.AutoContinue);
+                        _nameHint = _settings.AutoContinue
+                            ? "已开启：默认自动继续（没有单独设置的会话都会沿用）"
+                            : "已关闭：默认不发「继续」，仍可在下面按会话单独开启";
+                    })),
+                ToggleCard(
+                    "启动时自动开主机并连中继",
+                    "仅已登录或配置了访问密钥时生效，不会弹登录框；关闭后启动需手动连接。",
+                    _settings.AutoStart,
+                    () => Apply(() =>
+                    {
+                        _settings.SetAutoStart(!_settings.AutoStart);
+                        _nameHint = _settings.AutoStart
+                            ? "已开启：下次启动自动开主机并连中继"
+                            : "已关闭：启动后需手动点「启动主机」与「连中继」";
+                    })),
+                ToggleCard(
+                    "不向手机/中继发送详细过程（思考正文与工具调用明细）",
+                    "思考只发「深度思考（N 字）」占位摘要，工具调用明细不发送；只影响远端，桌面端仍可展开查看完整过程。",
+                    _settings.HideReasoningFromRemote,
+                    () => Apply(() =>
+                    {
+                        _settings.SetHideReasoningFromRemote(!_settings.HideReasoningFromRemote);
+                        _nameHint = _settings.HideReasoningFromRemote
+                            ? "已开启：思考只发「深度思考（N 字）」占位摘要，工具调用明细不发送；桌面本地仍可查看完整过程"
+                            : "已关闭：思考正文和工具调用明细会随会话一起发送到手机/中继";
+                    })),
+                ToggleCard(
+                    "禁止电脑进入睡眠/休眠（保持常亮待机）",
+                    "只阻止空闲自动睡眠/休眠，不阻止手动睡眠、合盖或关闭显示器。",
+                    _settings.PreventSleep,
+                    () => Apply(() =>
+                    {
+                        _settings.SetPreventSleep(!_settings.PreventSleep);
+                        var applied = _settings.PreventSleep
+                            ? PowerKeepAwake.Apply(true)
+                            : PowerKeepAwake.Apply(false);
 
-        var scroll = Ui.Box("desk-scroll desk-grow", content);
-        scroll.ScrollController = new ScrollController();
+                        _nameHint = _settings.PreventSleep
+                            ? applied
+                                ? "已开启：程序运行期间阻止系统因空闲自动睡眠/休眠（屏幕仍可关闭，手动睡眠或合盖不受影响）"
+                                : "开启失败：当前系统不支持或调用被拒绝，详见 log.txt"
+                            : "已关闭：系统可按电源计划自动睡眠/休眠";
+                    })),
+                ToggleCard(
+                    "定期清空回收站（每 1 分钟，永久删除）",
+                    "程序运行期间每 1 分钟清空一次回收站，文件直接永久删除且无法恢复；系统不支持时详见 log.txt。",
+                    _settings.EmptyRecycleBin,
+                    () => Apply(() =>
+                    {
+                        _settings.SetEmptyRecycleBin(!_settings.EmptyRecycleBin);
+                        _recycleBinFailed = false;
+                        AppLog.Info("recycle-bin", _settings.EmptyRecycleBin
+                            ? "定期清空回收站：开（每 1 分钟）"
+                            : "定期清空回收站：关");
 
-        var panel = Ui.Box("desk-dialog desk-col",
-            Ui.Box("desk-settings-header",
-                Ui.Txt("更多设置", "desk-settings-title"),
-                Ui.Txt("这些选项只影响本机，改动立即生效。", "desk-settings-subtitle")),
-            scroll,
-            Ui.Divider(),
-            Ui.Box("desk-settings-footer",
-                Ui.Btn("中继设置", () =>
-                {
-                    dialog.Close();
-                    ShowRelaySettings();
-                }, "desk-btn-sm"),
-                Ui.Btn("配置目录", OpenConfigDirectory, "desk-btn-sm"),
-                Ui.Spacer(),
-                Ui.Btn("退出", Ui.Shutdown, "desk-btn-sm"),
-                Ui.Btn("关闭", dialog.Close, "desk-btn-sm", accent: true)),
-            Ui.Txt(AppPaths.Description, "desk-muted"));
+                        _nameHint = _settings.EmptyRecycleBin
+                            ? "已开启：程序运行期间每 1 分钟清空一次回收站（文件永久删除，无法恢复）"
+                            : "已关闭：不会自动清空回收站";
+                    }))
+            };
 
+            var content = Ui.Box("desk-col",
+                Ui.Box("desk-settings-card",
+                    Ui.Txt("设备标识", "desk-settings-name"),
+                    Ui.Txt("服务器与手机端看到的名字，修改后对下一次连接生效。", "desk-settings-desc"),
+                    Ui.Box("desk-settings-inline",
+                        nameBox,
+                        Ui.Btn("保存标识", () => Apply(() =>
+                        {
+                            var name = _settings.Rename(nameBox.Text);
+                            nameBox.Text = name;
+                            _nameValue = name;
+                            _nameHint = $"标识已改为「{name}」（服务器与手机端会看到这个名字，改动对下一次连接生效） · {AppPaths.Description}";
+                            _renderedRevision = -1;
+                        }), "desk-settings-toggle"))),
+                Ui.Box("desk-settings-group",
+                    Ui.Txt("全局设置（所有会话共用）", "desk-settings-group-title"),
+                    Ui.Txt("例如是否向手机/中继发送详细过程、禁止睡眠等，对所有 IDE 会话生效。", "desk-settings-desc")),
+                Ui.Box("desk-settings-grid", [.. globalCards]),
+                Ui.Box("desk-settings-group",
+                    Ui.Txt("按会话设置（保存在 BLite）", "desk-settings-group-title"),
+                    Ui.Txt("会话按项目目录区分；同一会话下的所有对话共用同一份设置，未设置的会话沿用上面的全局默认值。", "desk-settings-desc")),
+                Ui.Box("desk-settings-grid", [.. sessionCards]));
+
+            var scroll = Ui.Box("desk-scroll desk-grow", content);
+            scroll.ScrollController = new ScrollController();
+
+            return Ui.Box("desk-dialog desk-col",
+                Ui.Box("desk-settings-header",
+                    Ui.Txt("设置", "desk-settings-title"),
+                    Ui.Txt("这些选项只影响本机，改动立即生效且不关闭窗口。", "desk-settings-subtitle")),
+                scroll,
+                Ui.Divider(),
+                Ui.Box("desk-settings-footer",
+                    Ui.Btn("中继设置", ShowRelaySettings, "desk-btn-sm"),
+                    Ui.Btn("配置目录", OpenConfigDirectory, "desk-btn-sm"),
+                    Ui.Spacer(),
+                    Ui.Btn("退出", Ui.Shutdown, "desk-btn-sm"),
+                    Ui.Btn("关闭", dialog.Close, "desk-btn-sm", accent: true)),
+                Ui.Txt(AppPaths.Description, "desk-muted"));
+        }
+
+        panel = new FuncComponent(BuildPanel);
         ShowDialogIn(dialog, panel);
     }
 
@@ -431,19 +466,10 @@ public sealed partial class DeskWindow
 
     private async Task AutoContinueCoreAsync()
     {
-        if (!_settings.AutoContinue)
-        {
-            if (_autoLine != "自动继续：关")
-            {
-                _autoLine = "自动继续：关";
-                RequestInvalidate();
-            }
-            return;
-        }
-
         var snapshot = _model.Snapshot();
         var now = DateTimeOffset.Now;
         var notes = new List<string>();
+        var anyEnabled = false;
 
         foreach (var (pid, state) in _tabByPid)
         {
@@ -454,6 +480,14 @@ public sealed partial class DeskWindow
 
             if (instance is null || conversation is null || !instance.Connected) continue;
 
+            var sessionKey = SessionKeys.For(instance);
+            var enabled = _sessionSettings.GetBool(
+                sessionKey, SessionSettingKeys.AutoContinue, _settings.AutoContinue);
+
+            if (!enabled) continue;
+
+            anyEnabled = true;
+
             var idle = !conversation.HasInflight && !conversation.Waiting;
 
             IReadOnlyList<BeadsIssue> ready = [];
@@ -462,7 +496,18 @@ public sealed partial class DeskWindow
             if (idle) ready = BeadsReady.Query(instance.Cwd, out readyError);
 
             var lastRole = conversation.Messages.Count > 0 ? conversation.Messages[^1].Role : null;
-            var decision = _autoContinue.Evaluate(pid, conversation.Id, idle, lastRole, ready, now);
+
+            DateTimeOffset? lastMessageAt = null;
+
+            if (conversation.Messages.Count > 0)
+            {
+                lastMessageAt = conversation.Messages
+                    .Select(m => m.UpdatedAt != default ? m.UpdatedAt : m.At)
+                    .Max();
+            }
+
+            var decision = _autoContinue.Evaluate(
+                pid, conversation.Id, idle, lastRole, ready, now, lastMessageAt);
 
             if (decision.ShouldPrompt)
             {
@@ -480,9 +525,11 @@ public sealed partial class DeskWindow
             notes.Add(Shorten($"{instance.Label} {decision.Reason}{suffix}", 60));
         }
 
-        var line = notes.Count == 0
-            ? "自动继续：开（没有可驱动的实例）"
-            : "自动继续：开 · " + string.Join(" · ", notes.Take(2));
+        var line = notes.Count > 0
+            ? "自动继续：开 · " + string.Join(" · ", notes.Take(2))
+            : anyEnabled
+                ? "自动继续：开（没有可驱动的实例）"
+                : "自动继续：关（按会话设置）";
 
         if (line != _autoLine)
         {
