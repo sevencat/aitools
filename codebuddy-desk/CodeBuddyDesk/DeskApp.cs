@@ -69,7 +69,7 @@ internal sealed class DeskApp : Application
     }
 
     /// <summary>窗口/任务栏图标：嵌在程序里的 app.ico，解出最大一帧交给 AwAUI。</summary>
-    private static Bitmap? LoadAppIcon()
+    internal static Bitmap? LoadAppIcon()
     {
         try
         {

@@ -344,10 +344,21 @@ internal sealed class SessionSettingsStore : IDisposable
         }
     }
 
+    /// <summary>退出前把队列里剩下的日志全部写完，不等 1 秒定时。</summary>
+    public async Task FlushAllChatLogsAsync(CancellationToken cancellationToken = default)
+    {
+        while (!cancellationToken.IsCancellationRequested && _chatLogQueue.Reader.Count > 0)
+        {
+            await FlushChatLogsAsync(cancellationToken).ConfigureAwait(false);
+        }
+    }
+
     public void Dispose()
     {
         if (_disposed) return;
         _disposed = true;
+
+        try { FlushAllChatLogsAsync().GetAwaiter().GetResult(); } catch (Exception) { }
 
         _logCts?.Cancel();
 

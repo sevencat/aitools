@@ -122,7 +122,7 @@ public sealed partial class DeskWindow
         try
         {
             _model.MarkConnected(instance, false, "连接中…");
-            var connection = new IdeConnection(instance, _model, _sessionSettings.EnqueueChatLog);
+            var connection = new IdeConnection(instance, _model, _sessionSettings.EnqueueChatLog, PushErrorToRelay);
             connection.Start();
             _connections.Add(connection);
             AppLog.Info("scan", $"已接入实例 pid={instance.Pid} cwd={instance.Cwd}");
@@ -269,7 +269,8 @@ public sealed partial class DeskWindow
             ? instance.Label
             : $"{instance.Label}  {string.Join(" ", marks)}";
 
-        var liveIds = new HashSet<string>(instance.Conversations.Select(c => c.Id), StringComparer.Ordinal);
+        var visibleConversations = instance.Conversations.Where(c => !c.IsUnnamed).ToList();
+        var liveIds = new HashSet<string>(visibleConversations.Select(c => c.Id), StringComparer.Ordinal);
 
         // 删除已经不存在的会话。
         state.Order.RemoveAll(id => !liveIds.Contains(id));
@@ -280,7 +281,7 @@ public sealed partial class DeskWindow
 
         // 按快照顺序同步。
         state.Order.Clear();
-        foreach (var conversation in instance.Conversations)
+        foreach (var conversation in visibleConversations)
         {
             if (!state.Views.TryGetValue(conversation.Id, out var view))
             {

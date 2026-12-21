@@ -27,8 +27,8 @@ public sealed class AutoContinueEngine
 
     public TimeSpan IdleBefore { get; init; } = TimeSpan.FromSeconds(20);
 
-    /// <summary>即便已经空闲，也要离最后一条消息至少这么久才催，避免刚说完就又发一句。</summary>
-    public TimeSpan MinSilenceAfterMessage { get; init; } = TimeSpan.FromSeconds(10);
+    /// <summary>即便已经空闲，也要离最后一次真实状态变化至少这么久才催。</summary>
+    public TimeSpan MinSilenceAfterState { get; init; } = TimeSpan.FromSeconds(10);
 
     public TimeSpan MinGap { get; init; } = TimeSpan.FromSeconds(45);
     public int MaxPerHour { get; init; } = 10;
@@ -61,7 +61,7 @@ public sealed class AutoContinueEngine
         string? lastMessageRole,
         IReadOnlyList<BeadsIssue> ready,
         DateTimeOffset now,
-        DateTimeOffset? lastMessageAt = null)
+        DateTimeOffset? lastStateAt = null)
     {
         lock (_gate)
         {
@@ -88,11 +88,11 @@ public sealed class AutoContinueEngine
                 return Remember(AutoContinueDecision.Skip($"空闲 {Seconds(now - state.IdleSince!.Value)}s，未到 {Seconds(IdleBefore)}s"));
             }
 
-            if (lastMessageAt is { } messageAt && messageAt != default &&
-                now - messageAt < MinSilenceAfterMessage)
+            if (lastStateAt is { } stateAt && stateAt != default &&
+                now - stateAt < MinSilenceAfterState)
             {
                 return Remember(AutoContinueDecision.Skip(
-                    $"距最后一条消息 {Seconds(now - messageAt)}s，未到 {Seconds(MinSilenceAfterMessage)}s"));
+                    $"距状态变化 {Seconds(now - stateAt)}s，未到 {Seconds(MinSilenceAfterState)}s"));
             }
 
             // 最后一条是用户消息 = 上一句还没被回答，这时再发只会排队堆积。

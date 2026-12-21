@@ -24,9 +24,12 @@ public sealed class IdeConnection : IAsyncDisposable
     private readonly IdeInstance _instance;
     private readonly DeskModel _model;
     private readonly Action<string, string, string>? _chatLogSink;
+    private readonly Action<IdeInstance, string>? _errorRelaySink;
     private readonly CancellationTokenSource _stop = new();
     private readonly Dictionary<long, TaskCompletionSource<JsonNode?>> _pending = new();
     private readonly HashSet<string> _subscribed = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, string> _lastStateErrors = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, string> _lastStateSignatures = new(StringComparer.Ordinal);
 
     private NamedPipeClientStream? _pipe;
     private StreamWriter? _writer;
@@ -51,11 +54,16 @@ public sealed class IdeConnection : IAsyncDisposable
     /// <summary>实例是刚写出来的（IDE 正在启动）时先不判死，避免把慢启动的窗口当成僵尸。</summary>
     private static readonly TimeSpan FreshGrace = TimeSpan.FromMinutes(2);
 
-    public IdeConnection(IdeInstance instance, DeskModel model, Action<string, string, string>? chatLogSink = null)
+    public IdeConnection(
+        IdeInstance instance,
+        DeskModel model,
+        Action<string, string, string>? chatLogSink = null,
+        Action<IdeInstance, string>? errorRelaySink = null)
     {
         _instance = instance;
         _model = model;
         _chatLogSink = chatLogSink;
+        _errorRelaySink = errorRelaySink;
     }
 
     public IdeInstance Instance => _instance;
@@ -650,7 +658,46 @@ public sealed class IdeConnection : IAsyncDisposable
             }
         }
 
-        _model.ApplyState(_instance, conversationId, activity, inflight, pending, ParseQuestions(state), ParseError(state["error"]));
+        var errorNode = state["error"];
+        var errorText = ParseError(errorNode);
+
+        if (errorNode is not null)
+        {
+            // 错误卡里的 Request ID / Trace ID 往往在 error.data 里，只记解析后的一句会丢掉这些字段。
+            var rawError = errorNode.ToJsonString(OutboundJson);
+
+            lock (_lastStateErrors)
+            {
+                if (!_lastStateErrors.TryGetValue(conversationId, out var previous) || previous != rawError)
+                {
+                    _lastStateErrors[conversationId] = rawError;
+                    PushChatLog(conversationId, "state-error", rawError);
+                    _errorRelaySink?.Invoke(_instance,
+                        "会话进入错误状态，已停止自动继续。\n" +
+                        (errorText is null ? "" : errorText + "\n") +
+                        "原始信息：" + rawError);
+                }
+            }
+        }
+        else
+        {
+            lock (_lastStateErrors) _lastStateErrors.Remove(conversationId);
+        }
+
+        var questions = ParseQuestions(state);
+        var stateSignature = $"{activity}|{inflight}|{pending.Count}|{questions.Count}|{errorText}";
+
+        lock (_lastStateSignatures)
+        {
+            if (!_lastStateSignatures.TryGetValue(conversationId, out var previous) || previous != stateSignature)
+            {
+                _lastStateSignatures[conversationId] = stateSignature;
+                PushChatLog(conversationId, "state",
+                    $"activity={activity} inflight={inflight} pending={pending.Count} questions={questions.Count} error={errorText ?? ""}");
+            }
+        }
+
+        _model.ApplyState(_instance, conversationId, activity, inflight, pending, questions, errorText);
     }
 
     /// <summary>

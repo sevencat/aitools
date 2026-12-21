@@ -16,12 +16,16 @@ public sealed partial class DeskWindow
 
     private Window CreateDialog(string title, double width, double height)
     {
-        return new Window(new WindowOptions
+        var options = new WindowOptions
         {
             Title = title,
             Size = new Size((float)width, (float)height),
             Resizable = false,
-        });
+        };
+
+        if (DeskApp.LoadAppIcon() is { } icon) options.Icon = icon;
+
+        return new Window(options);
     }
 
     private void ShowDialogIn(Window dialog, Node content)
@@ -460,6 +464,35 @@ public sealed partial class DeskWindow
         }
     }
 
+    /// <summary>
+    /// 把会话错误包装成一个虚拟对话写入模型。远端只要已经连上，就会收到 workspace/changed，
+    /// 刷新后能看到这个「错误上报」会话；已 attach 的对话还会通过 acp/update 收到正文。
+    /// </summary>
+    private void PushErrorToRelay(IdeInstance instance, string detail)
+    {
+        const string chatId = "desk-error";
+
+        try
+        {
+            _model.SetConversations(instance, [(chatId, "错误上报")]);
+            _model.UpsertMessage(
+                instance,
+                chatId,
+                "desk-error-" + Guid.NewGuid().ToString("N")[..12],
+                "assistant",
+                Shorten(detail, 8000),
+                streaming: false);
+
+            _host.NotifyWorkspaceChanged();
+            _renderedRevision = -1;
+            SafeRefresh();
+        }
+        catch (Exception error)
+        {
+            AppLog.Error("error-relay", error);
+        }
+    }
+
     // ------------------------------------------------------------------ 自动继续
 
     private async Task AutoContinueTickAsync()
@@ -490,6 +523,9 @@ public sealed partial class DeskWindow
 
             if (instance is null || conversation is null || !instance.Connected) continue;
 
+            // 错误状态说明这一轮已经失败，自动继续不能再往里塞「继续」。
+            if (conversation.Failed) continue;
+
             var sessionKey = SessionKeys.For(instance);
             var enabled = _sessionSettings.GetBool(
                 sessionKey, SessionSettingKeys.AutoContinue, _settings.AutoContinue);
@@ -504,17 +540,12 @@ public sealed partial class DeskWindow
 
             var lastRole = conversation.Messages.Count > 0 ? conversation.Messages[^1].Role : null;
 
-            DateTimeOffset? lastMessageAt = null;
-
-            if (conversation.Messages.Count > 0)
-            {
-                lastMessageAt = conversation.Messages
-                    .Select(m => m.UpdatedAt != default ? m.UpdatedAt : m.At)
-                    .Max();
-            }
+            DateTimeOffset? lastStateAt = conversation.StateUpdatedAt == default
+                ? null
+                : conversation.StateUpdatedAt;
 
             var decision = _autoContinue.Evaluate(
-                pid, conversation.Id, idle, lastRole, ready, now, lastMessageAt);
+                pid, conversation.Id, idle, lastRole, ready, now, lastStateAt);
 
             if (decision.ShouldPrompt)
             {

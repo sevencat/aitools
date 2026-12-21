@@ -548,9 +548,9 @@ if (args.Contains("--autocontinuecheck"))
 
     var freshMessage = new AutoContinueEngine();
     freshMessage.Evaluate(5, "c5", true, "assistant", issues, t);
-    lines.Add("15 recentMessage=" + freshMessage.Evaluate(
+    lines.Add("15 recentState=" + freshMessage.Evaluate(
         5, "c5", true, "assistant", issues, t.AddSeconds(25), t.AddSeconds(20)).Reason);
-    lines.Add("16 oldMessage=" + freshMessage.Evaluate(
+    lines.Add("16 oldState=" + freshMessage.Evaluate(
         5, "c5", true, "assistant", issues, t.AddSeconds(50), t.AddSeconds(20)).ShouldPrompt);
 
     // 设置往返：开关必须能落盘并读回，否则重启就丢。
@@ -704,8 +704,21 @@ if (args.Contains("--blitecheck"))
             lines.Add("11 totalCount=" + store.CountAllChatLogsAsync().GetAwaiter().GetResult());
         }
 
-        lines.Add("12 sameSession=" + (SessionKeys.For(@"F:\work\demo", 9999) == key));
-        lines.Add("13 dbFile=" + File.Exists(Path.Combine(temp, "session-settings.blite")));
+        using (var store = new SessionSettingsStore(temp) { ChatLogKeepPerChat = 500 })
+        {
+            store.ChatLogEnabled = true;
+
+            for (var i = 0; i < 300; i++)
+            {
+                store.EnqueueChatLog(key, "chat-2", "line-" + i);
+            }
+
+            store.FlushAllChatLogsAsync().GetAwaiter().GetResult();
+            lines.Add("14 flushAll=" + (store.CountChatLogsAsync(key, "chat-2").GetAwaiter().GetResult() == 300));
+        }
+
+        lines.Add("15 sameSession=" + (SessionKeys.For(@"F:\work\demo", 9999) == key));
+        lines.Add("16 dbFile=" + File.Exists(Path.Combine(temp, "session-settings.blite")));
     }
     finally
     {

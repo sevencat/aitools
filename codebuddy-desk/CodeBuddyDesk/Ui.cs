@@ -165,6 +165,10 @@ internal static class DeskStyles
             font-weight: 600;
         }
 
+        .desk-tab.is-error { color: #8B1A1A; }
+        .desk-tab.is-working { color: #1F6FEB; }
+        .desk-tab.is-waiting { color: #9A6700; }
+
         .desk-instance-body {
             flex: 1;
             min-height: 0;

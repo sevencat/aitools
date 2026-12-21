@@ -24,12 +24,16 @@ public sealed class OctopusHostRunner : IAsyncDisposable
     private readonly DeskSettings _settings;
 
     private RemoteHostService? _host;
+    private DeskWorkspace? _workspace;
     private DeviceIdentity? _identity;
     private Task? _watch;
     private RelaySession? _relaySession;
     private RelayHostLink? _relayLink;
     private CancellationTokenSource? _relayCts;
     private Task? _relayKeepFresh;
+
+    /// <summary>注入虚拟会话后通知已连接的远端刷新会话列表。</summary>
+    public void NotifyWorkspaceChanged() => _workspace?.RaiseChanged();
 
     // ------------------------------------------------------------------ 中继下发的通知（界面显示）
 
@@ -147,6 +151,8 @@ public sealed class OctopusHostRunner : IAsyncDisposable
             _connectionOf,
             () => _settings.DisplayName,
             () => _settings.HideReasoningFromRemote);
+
+        _workspace = workspace;
 
         var host = new RemoteHostService(
             _identity,

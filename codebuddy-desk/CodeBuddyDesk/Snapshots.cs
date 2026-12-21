@@ -77,10 +77,14 @@ public sealed record ConversationSnapshot(
     IReadOnlyList<MessageSnapshot> Messages,
     IReadOnlyList<ApprovalSnapshot> Pending,
     IReadOnlyList<QuestionSnapshot>? Questions = null,
-    string? Error = null)
+    string? Error = null,
+    DateTimeOffset StateUpdatedAt = default)
 {
     /// <summary>有任一项在等人：审批或提问。用于 tab 提醒、手机端状态与自动继续的拦截。</summary>
     public bool Waiting => Pending.Count > 0 || OpenQuestions.Count > 0;
+
+    /// <summary>还没拿到标题的会话：界面不显示，也不推送到中转。</summary>
+    public bool IsUnnamed => string.IsNullOrWhiteSpace(Title) || Title == "(未命名对话)";
 
     /// <summary>待回答的提问（A/B/C 选择、自由输入）。</summary>
     public IReadOnlyList<QuestionSnapshot> OpenQuestions => Questions ?? [];

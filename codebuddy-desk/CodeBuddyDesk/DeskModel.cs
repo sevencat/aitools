@@ -256,6 +256,7 @@ public sealed class DeskModel
             conversation.Activity = activity;
             conversation.HasInflight = hasInflight;
             conversation.Error = normalized;
+            conversation.StateUpdatedAt = DateTimeOffset.Now;
 
             if (!samePending)
             {
@@ -313,7 +314,8 @@ public sealed class DeskModel
                         messages,
                         pending,
                         [.. conversation.Questions],
-                        conversation.Error));
+                        conversation.Error,
+                        conversation.StateUpdatedAt));
                 }
 
                 instances.Add(new InstanceSnapshot(
@@ -378,6 +380,9 @@ public sealed class DeskModel
         public string Title { get; set; } = "";
         public string Activity { get; set; } = "unknown";
         public bool HasInflight { get; set; }
+
+        /// <summary>状态最后一次真正变化的时间；自动继续以它为准，而不是看最后一条消息。</summary>
+        public DateTimeOffset StateUpdatedAt { get; set; } = DateTimeOffset.Now;
 
         /// <summary>
         /// 工具调用 id → 「工具名 + 完整参数」。审批卡片的 <c>requestId</c> 就是这个 id，

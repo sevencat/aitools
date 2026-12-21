@@ -73,9 +73,20 @@ public sealed partial class DeskWindow
                 })));
     }
 
+    private static (string Icon, string Class) StateMark(ConversationSnapshot? conversation)
+    {
+        if (conversation is null) return ("●", "");
+        if (conversation.Failed) return ("⚠", " is-error");
+        if (conversation.Waiting) return ("?", " is-waiting");
+        if (conversation.HasInflight || conversation.Activity is "running" or "working") return ("◐", " is-working");
+        if (conversation.Activity == "idle") return ("●", "");
+        return ("·", "");
+    }
+
     private Node BuildTabs()
     {
         var children = new List<Node?>();
+        var snapshot = _model.Snapshot();
 
         // 不再分「实例→会话」两层：每个会话直接和所属实例拼成一个标签。
         foreach (var state in _tabOrder)
@@ -83,7 +94,8 @@ public sealed partial class DeskWindow
             if (state.Order.Count == 0)
             {
                 var active = _selectedPid == state.Pid;
-                children.Add(Ui.Btn(state.HeaderText, () => SelectInstance(state.Pid),
+                var connected = snapshot.Instances.FirstOrDefault(i => i.Pid == state.Pid)?.Connected == true;
+                children.Add(Ui.Btn((connected ? "● " : "○ ") + state.HeaderText, () => SelectInstance(state.Pid),
                     "desk-tab" + (active ? " is-active" : "")));
                 continue;
             }
@@ -92,9 +104,12 @@ public sealed partial class DeskWindow
             {
                 var view = state.Views[id];
                 var active = _selectedPid == state.Pid && state.Selected == id;
-                var header = $"{view.HeaderText} - {state.HeaderText}";
+                var conversation = snapshot.Instances.FirstOrDefault(i => i.Pid == state.Pid)?
+                    .Conversations.FirstOrDefault(c => c.Id == id);
+                var (icon, stateClass) = StateMark(conversation);
+                var header = $"{icon} {view.HeaderText} - {state.HeaderText}";
                 children.Add(Ui.Btn(header, () => SelectConversation(state.Pid, id),
-                    "desk-tab" + (active ? " is-active" : "")));
+                    "desk-tab" + stateClass + (active ? " is-active" : "")));
             }
         }
 

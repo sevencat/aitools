@@ -87,6 +87,7 @@ public sealed class DeskWorkspace : IHostWorkspace
         if (instance is null) return Task.FromResult<IReadOnlyList<ItemMessage>>([]);
 
         var items = instance.Conversations
+            .Where(conversation => !conversation.IsUnnamed)
             .Select(conversation => new ItemMessage
             {
                 Id = ItemId(pid, conversation.Id),
@@ -727,7 +728,7 @@ public sealed class DeskWorkspace : IHostWorkspace
     private ConversationSnapshot? FindConversation(int pid, string conversationId)
         => _model.Snapshot().Instances
             .FirstOrDefault(i => i.Pid == pid)?
-            .Conversations.FirstOrDefault(c => c.Id == conversationId);
+            .Conversations.FirstOrDefault(c => c.Id == conversationId && !c.IsUnnamed);
 
     /// <summary>文件路径必须落在某个 IDE 项目的目录里。</summary>
     private string ResolveInAnyProject(string path)
