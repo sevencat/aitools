@@ -29,7 +29,7 @@ public sealed class IdeConnection : IAsyncDisposable
     private readonly Dictionary<long, TaskCompletionSource<JsonNode?>> _pending = new();
     private readonly HashSet<string> _subscribed = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _lastStateErrors = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, string> _lastStateSignatures = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, string> _lastStateRaw = new(StringComparer.Ordinal);
 
     private NamedPipeClientStream? _pipe;
     private StreamWriter? _writer;
@@ -407,13 +407,13 @@ public sealed class IdeConnection : IAsyncDisposable
         }, TimeSpan.FromSeconds(15), cancellationToken).ConfigureAwait(false);
     }
 
-    private void PushChatLog(string conversationId, string tag, string text)
+    private void PushChatLog(string conversationId, string tag, string text, int maxChars = 4000)
     {
         if (_chatLogSink is null) return;
 
         try
         {
-            _chatLogSink(SessionKeys.For(_instance), conversationId, tag + " " + Clip(text, 4000));
+            _chatLogSink(SessionKeys.For(_instance), conversationId, tag + " " + Clip(text, maxChars));
         }
         catch (Exception)
         {
@@ -685,15 +685,16 @@ public sealed class IdeConnection : IAsyncDisposable
         }
 
         var questions = ParseQuestions(state);
-        var stateSignature = $"{activity}|{inflight}|{pending.Count}|{questions.Count}|{errorText}";
+        var rawState = state.ToJsonString(OutboundJson);
 
-        lock (_lastStateSignatures)
+        lock (_lastStateRaw)
         {
-            if (!_lastStateSignatures.TryGetValue(conversationId, out var previous) || previous != stateSignature)
+            if (!_lastStateRaw.TryGetValue(conversationId, out var previous) || previous != rawState)
             {
-                _lastStateSignatures[conversationId] = stateSignature;
+                _lastStateRaw[conversationId] = rawState;
                 PushChatLog(conversationId, "state",
                     $"activity={activity} inflight={inflight} pending={pending.Count} questions={questions.Count} error={errorText ?? ""}");
+                PushChatLog(conversationId, "state-raw", rawState, maxChars: 16000);
             }
         }
 

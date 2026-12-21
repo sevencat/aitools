@@ -299,6 +299,37 @@ internal sealed class SessionSettingsStore : IDisposable
         }
     }
 
+    /// <summary>清空所有 session 的聊天日志，包括队列里还没写入的记录。</summary>
+    public async Task<int> ClearChatLogsAsync()
+    {
+        while (_chatLogQueue.Reader.TryRead(out _)) { }
+
+        await _gate.WaitAsync().ConfigureAwait(false);
+
+        try
+        {
+            var records = await Db.ChatLogs.AsQueryable()
+                .ToListAsync(CancellationToken.None)
+                .ConfigureAwait(false);
+
+            foreach (var record in records)
+            {
+                await Db.ChatLogs.DeleteAsync(record.Id).ConfigureAwait(false);
+            }
+
+            return records.Count;
+        }
+        catch (Exception error)
+        {
+            FailOnce(error, "清空聊天调试日志失败");
+            return 0;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
     /// <summary>界面用：读当前 BLite 里的调试日志总条数。</summary>
     public async Task<int> CountAllChatLogsAsync()
     {

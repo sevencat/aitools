@@ -25,6 +25,23 @@ void FinishCheck()
     Ui.Shutdown();
 }
 
+var snoopArgument = args.FirstOrDefault(a =>
+    a == "--acpsnoop" || a.StartsWith("--acpsnoop=", StringComparison.Ordinal));
+
+if (snoopArgument is not null)
+{
+    int? snoopPid = null;
+
+    if (snoopArgument.Length > "--acpsnoop=".Length &&
+        int.TryParse(snoopArgument["--acpsnoop=".Length..], out var parsedPid))
+    {
+        snoopPid = parsedPid;
+    }
+
+    AcpSnoop.RunAsync(snoopPid).GetAwaiter().GetResult();
+    return;
+}
+
 if (args.Contains("--autorelaycheck"))
 {
     // 自检：给了访问密钥时，判定为「可自动连」，且自动连接绝不发起设备码登录。
@@ -553,6 +570,22 @@ if (args.Contains("--autocontinuecheck"))
     lines.Add("16 oldState=" + freshMessage.Evaluate(
         5, "c5", true, "assistant", issues, t.AddSeconds(50), t.AddSeconds(20)).ShouldPrompt);
 
+    var unansweredConversation = new ConversationSnapshot(
+        "u-c1", "t", "idle", false,
+        [new MessageSnapshot("m-u1", "user", "继续", false, false, null, t.AddSeconds(-30), t.AddSeconds(-30))],
+        [],
+        StateUpdatedAt: t.AddSeconds(-30));
+    lines.Add("17 unanswered=" + AutoContinueEngine.IsUnansweredRequest(unansweredConversation, t));
+
+    var answeredConversation = new ConversationSnapshot(
+        "u-c2", "t", "idle", false,
+        [new MessageSnapshot("m-u2", "assistant", "已完成", false, false, null, t.AddSeconds(-30), t.AddSeconds(-30))],
+        [],
+        StateUpdatedAt: t.AddSeconds(-30));
+    lines.Add("18 answeredNotUnanswered=" + !AutoContinueEngine.IsUnansweredRequest(answeredConversation, t));
+    lines.Add("19 busyPreparing=" + AutoContinueEngine.IsBusyActivity("preparing"));
+    lines.Add("20 idleActivity=" + !AutoContinueEngine.IsBusyActivity("idle"));
+
     // 设置往返：开关必须能落盘并读回，否则重启就丢。
     var temp = Path.Combine(Path.GetTempPath(), "cbd-autocont-" + Guid.NewGuid().ToString("N")[..8]);
 
@@ -715,10 +748,13 @@ if (args.Contains("--blitecheck"))
 
             store.FlushAllChatLogsAsync().GetAwaiter().GetResult();
             lines.Add("14 flushAll=" + (store.CountChatLogsAsync(key, "chat-2").GetAwaiter().GetResult() == 300));
+
+            var cleared = store.ClearChatLogsAsync().GetAwaiter().GetResult();
+            lines.Add("15 cleared=" + (cleared > 0 && store.CountAllChatLogsAsync().GetAwaiter().GetResult() == 0));
         }
 
-        lines.Add("15 sameSession=" + (SessionKeys.For(@"F:\work\demo", 9999) == key));
-        lines.Add("16 dbFile=" + File.Exists(Path.Combine(temp, "session-settings.blite")));
+        lines.Add("16 sameSession=" + (SessionKeys.For(@"F:\work\demo", 9999) == key));
+        lines.Add("17 dbFile=" + File.Exists(Path.Combine(temp, "session-settings.blite")));
     }
     finally
     {

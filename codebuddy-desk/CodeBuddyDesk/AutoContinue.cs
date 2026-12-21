@@ -1,3 +1,5 @@
+using System.Linq;
+
 namespace CodeBuddyDesk;
 
 /// <summary>一次「要不要催 agent 继续」的判断结果。</summary>
@@ -23,7 +25,7 @@ public sealed class AutoContinueEngine
 {
     /// <summary>自动继续时发送固定文案，不附带任务数量、ID 或标题。</summary>
     public const string ContinuationPrompt =
-        "继续，按项目规则挑最高优先级的认领并推进；完成后用 bds close 关掉，再检查 bds ready。";
+        "继续，按项目规则挑最高优先级的认领并推进；完成后用 bds close 关掉。";
 
     public TimeSpan IdleBefore { get; init; } = TimeSpan.FromSeconds(20);
 
@@ -53,6 +55,37 @@ public sealed class AutoContinueEngine
 
     /// <summary>本小时已经催了几次。</summary>
     public int DispatchedThisHour { get { lock (_gate) return _hourCount; } }
+
+    /// <summary>IDE 的这些活动状态都算「还在忙」，哪怕 hasInflight 暂时是 false。</summary>
+    public static bool IsBusyActivity(string? activity) =>
+        activity is not null &&
+        (activity.Equals("running", StringComparison.OrdinalIgnoreCase) ||
+         activity.Equals("preparing", StringComparison.OrdinalIgnoreCase) ||
+         activity.Equals("working", StringComparison.OrdinalIgnoreCase) ||
+         activity.Equals("thinking", StringComparison.OrdinalIgnoreCase) ||
+         activity.Equals("cancelling", StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>
+    /// 检测「请求已经发出去，但状态又回到空闲，始终没收到回复」。
+    /// 这类情况通常就是模型侧报了 MAX_TOKENS 之类的错，只是 IDE 没把错误写进 ACP。
+    /// </summary>
+    public static bool IsUnansweredRequest(
+        ConversationSnapshot conversation,
+        DateTimeOffset now,
+        TimeSpan? grace = null)
+    {
+        if (conversation.Failed || conversation.HasInflight || conversation.Waiting) return false;
+        if (IsBusyActivity(conversation.Activity)) return false;
+
+        var last = conversation.Messages.LastOrDefault();
+        if (last?.Role != "user") return false;
+
+        var lastActivity = last.UpdatedAt != default ? last.UpdatedAt : last.At;
+        var stateAt = conversation.StateUpdatedAt != default ? conversation.StateUpdatedAt : lastActivity;
+        var quietSince = stateAt > lastActivity ? stateAt : lastActivity;
+
+        return now - quietSince >= (grace ?? TimeSpan.FromSeconds(10));
+    }
 
     public AutoContinueDecision Evaluate(
         int pid,

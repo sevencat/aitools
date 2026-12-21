@@ -310,6 +310,14 @@ public sealed partial class DeskWindow
                 Ui.Box("desk-settings-footer",
                     Ui.Btn("中继设置", ShowRelaySettings, "desk-btn-sm"),
                     Ui.Btn("配置目录", OpenConfigDirectory, "desk-btn-sm"),
+                    Ui.Btn("清空日志", () => AppLog.Run("chat-log-clear", async () =>
+                    {
+                        var count = await _sessionSettings.ClearChatLogsAsync();
+                        _chatLogCountLine = "调试日志：0 条";
+                        _nameHint = $"已清空所有会话的聊天日志（{count} 条）";
+                        RequestInvalidate();
+                        panel?.Invalidate();
+                    }), "desk-btn-sm"),
                     Ui.Spacer(),
                     Ui.Btn("退出", Ui.Shutdown, "desk-btn-sm"),
                     Ui.Btn("关闭", dialog.Close, "desk-btn-sm", accent: true)),
@@ -527,12 +535,41 @@ public sealed partial class DeskWindow
             if (conversation.Failed) continue;
 
             var sessionKey = SessionKeys.For(instance);
+            // IDE 在 preparing/running 时偶尔会把 hasInflight 报成 false，不能只看 hasInflight。
+            var idle = !conversation.HasInflight && !conversation.Waiting &&
+                       !AutoContinueEngine.IsBusyActivity(conversation.Activity);
+            var lastMessage = conversation.Messages.Count > 0 ? conversation.Messages[^1] : null;
+
+            // 用户/自动继续发出了请求，但状态又回到空闲且迟迟没有回复：
+            // IDE 经常只在自己界面弹 MAX_TOKENS，却不通过 ACP 报 error，只能这样兜底识别。
+            if (lastMessage?.Role == "user" && AutoContinueEngine.IsUnansweredRequest(conversation, now))
+            {
+                if (!_lastUnansweredRequests.TryGetValue(conversation.Id, out var seen) || seen != lastMessage.Id)
+                {
+                    _lastUnansweredRequests[conversation.Id] = lastMessage.Id;
+
+                    var detail =
+                        "请求发出后没有收到回复，但会话状态已回到空闲。\n" +
+                        $"会话：{conversation.Title}\n" +
+                        $"最后请求：{lastMessage.Text}";
+
+                    _sessionSettings.EnqueueChatLog(sessionKey, conversation.Id, "unanswered-request " + detail);
+
+                    if (ConnectionFor(pid) is { } liveConnection)
+                    {
+                        PushErrorToRelay(liveConnection.Instance, detail);
+                    }
+                }
+
+                continue;
+            }
+
+            if (lastMessage?.Role != "user") _lastUnansweredRequests.Remove(conversation.Id);
+
             var enabled = _sessionSettings.GetBool(
                 sessionKey, SessionSettingKeys.AutoContinue, _settings.AutoContinue);
 
             if (!enabled) continue;
-
-            var idle = !conversation.HasInflight && !conversation.Waiting;
 
             IReadOnlyList<BeadsIssue> ready = [];
 

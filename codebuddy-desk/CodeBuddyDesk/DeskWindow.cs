@@ -69,6 +69,7 @@ public sealed partial class DeskWindow : IDisposable
     private readonly SessionSettingsStore _sessionSettings;
     private readonly OctopusHostRunner _host;
     private readonly AutoContinueEngine _autoContinue = new();
+    private readonly Dictionary<string, string> _lastUnansweredRequests = new(StringComparer.Ordinal);
 
     private readonly List<IdeConnection> _connections = [];
     private readonly Dictionary<int, string> _abandoned = [];
