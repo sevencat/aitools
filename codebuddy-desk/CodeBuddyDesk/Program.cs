@@ -677,8 +677,35 @@ if (args.Contains("--blitecheck"))
             lines.Add("4 persistedOff=" + !store.GetBool(key, SessionSettingKeys.AutoContinue, true));
         }
 
-        lines.Add("5 sameSession=" + (SessionKeys.For(@"F:\work\demo", 9999) == key));
-        lines.Add("6 dbFile=" + File.Exists(Path.Combine(temp, "session-settings.blite")));
+        using (var store = new SessionSettingsStore(temp) { ChatLogKeepPerChat = 5 })
+        {
+            store.ChatLogEnabled = false;
+            store.EnqueueChatLog(key, "chat-1", "关闭时不写");
+            store.FlushChatLogsAsync().GetAwaiter().GetResult();
+            lines.Add("7 disabledNoLog=" + (store.CountChatLogsAsync(key, "chat-1").GetAwaiter().GetResult() == 0));
+
+            store.ChatLogEnabled = true;
+
+            for (var i = 0; i < 8; i++)
+            {
+                store.EnqueueChatLog(key, "chat-1", "line-" + i);
+            }
+
+            store.FlushChatLogsAsync().GetAwaiter().GetResult();
+
+            var count = store.CountChatLogsAsync(key, "chat-1").GetAwaiter().GetResult();
+            lines.Add("8 chatLogCount=" + count);
+            lines.Add("9 prunedTo5=" + (count == 5));
+
+            store.ChatLogEnabled = false;
+            store.EnqueueChatLog(key, "chat-1", "关闭后不再写");
+            store.FlushChatLogsAsync().GetAwaiter().GetResult();
+            lines.Add("10 offStopsLog=" + (store.CountChatLogsAsync(key, "chat-1").GetAwaiter().GetResult() == count));
+            lines.Add("11 totalCount=" + store.CountAllChatLogsAsync().GetAwaiter().GetResult());
+        }
+
+        lines.Add("12 sameSession=" + (SessionKeys.For(@"F:\work\demo", 9999) == key));
+        lines.Add("13 dbFile=" + File.Exists(Path.Combine(temp, "session-settings.blite")));
     }
     finally
     {

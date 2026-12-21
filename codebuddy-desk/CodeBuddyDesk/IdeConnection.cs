@@ -23,6 +23,7 @@ public sealed class IdeConnection : IAsyncDisposable
 
     private readonly IdeInstance _instance;
     private readonly DeskModel _model;
+    private readonly Action<string, string, string>? _chatLogSink;
     private readonly CancellationTokenSource _stop = new();
     private readonly Dictionary<long, TaskCompletionSource<JsonNode?>> _pending = new();
     private readonly HashSet<string> _subscribed = new(StringComparer.Ordinal);
@@ -50,10 +51,11 @@ public sealed class IdeConnection : IAsyncDisposable
     /// <summary>实例是刚写出来的（IDE 正在启动）时先不判死，避免把慢启动的窗口当成僵尸。</summary>
     private static readonly TimeSpan FreshGrace = TimeSpan.FromMinutes(2);
 
-    public IdeConnection(IdeInstance instance, DeskModel model)
+    public IdeConnection(IdeInstance instance, DeskModel model, Action<string, string, string>? chatLogSink = null)
     {
         _instance = instance;
         _model = model;
+        _chatLogSink = chatLogSink;
     }
 
     public IdeInstance Instance => _instance;
@@ -386,6 +388,8 @@ public sealed class IdeConnection : IAsyncDisposable
 
     public async Task PromptAsync(string conversationId, string text, CancellationToken cancellationToken = default)
     {
+        PushChatLog(conversationId, "user-prompt", text);
+
         await EnsureAttachedAsync(conversationId, cancellationToken).ConfigureAwait(false);
 
         await RequestAsync("prompt/submit", new JsonObject
@@ -394,6 +398,23 @@ public sealed class IdeConnection : IAsyncDisposable
             ["prompt"] = text
         }, TimeSpan.FromSeconds(15), cancellationToken).ConfigureAwait(false);
     }
+
+    private void PushChatLog(string conversationId, string tag, string text)
+    {
+        if (_chatLogSink is null) return;
+
+        try
+        {
+            _chatLogSink(SessionKeys.For(_instance), conversationId, tag + " " + Clip(text, 4000));
+        }
+        catch (Exception)
+        {
+            // 调试日志绝不能影响消息处理。
+        }
+    }
+
+    private static string Clip(string text, int max) =>
+        string.IsNullOrEmpty(text) ? "" : text.Length <= max ? text : text[..max] + "…";
 
     public async Task RespondAsync(string conversationId, string requestId, string optionId, CancellationToken cancellationToken = default)
     {
@@ -575,6 +596,9 @@ public sealed class IdeConnection : IAsyncDisposable
 
         // 抓包：原始 content + 解析出的片段同时落盘，显示歪了就能直接对照是哪一层的问题。
         MessageLog.Write(_instance.Pid, conversationId, id, role, message["content"], parts, streaming);
+
+        var raw = message.ToJsonString(OutboundJson);
+        PushChatLog(conversationId, $"{role}:{id}:{streaming}", Clip(raw, 4000));
 
         // 正文用摊平文本保存（dump/自检用），界面按 parts 渲染。
         // 同时把工具调用的完整参数存起来，审批卡片靠它显示「要跑什么命令 / 访问什么网址」。

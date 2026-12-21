@@ -122,7 +122,7 @@ public sealed partial class DeskWindow
         try
         {
             _model.MarkConnected(instance, false, "连接中…");
-            var connection = new IdeConnection(instance, _model);
+            var connection = new IdeConnection(instance, _model, _sessionSettings.EnqueueChatLog);
             connection.Start();
             _connections.Add(connection);
             AppLog.Info("scan", $"已接入实例 pid={instance.Pid} cwd={instance.Cwd}");
@@ -512,7 +512,7 @@ public sealed partial class DeskWindow
         var builder = new StringBuilder();
         builder.Append(_status).Append('|').Append(_hostLine).Append('|').Append(_relayLine)
             .Append('|').Append(_hostButtonText).Append('|').Append(_relayButtonText)
-            .Append('|').Append(_autoLine).Append('|').Append(_nameHint).Append('|')
+            .Append('|').Append(_nameHint).Append('|')
             .Append(_pairingCode).Append('|').Append(_pairingDeviceId)
             .Append('|').Append(_relayNoticeKind).Append('|').Append(_relayNotice)
             .Append('|').Append(_selectedPid);

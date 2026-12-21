@@ -256,6 +256,18 @@ public sealed partial class DeskWindow
                         _nameHint = _settings.EmptyRecycleBin
                             ? "已开启：程序运行期间每 1 分钟清空一次回收站（文件永久删除，无法恢复）"
                             : "已关闭：不会自动清空回收站";
+                    })),
+                ToggleCard(
+                    "写聊天调试日志到 BLite（每个会话/对话最近 1000 条）",
+                    "开启后消息先进入内存队列，后台线程每 1 秒批量写入 session-settings.blite 并清理旧记录；关闭后停止写入。",
+                    _settings.WriteChatLog,
+                    () => Apply(() =>
+                    {
+                        _settings.SetWriteChatLog(!_settings.WriteChatLog);
+                        _sessionSettings.ChatLogEnabled = _settings.WriteChatLog;
+                        _nameHint = _settings.WriteChatLog
+                            ? "已开启：聊天消息写入 BLite 的 chat_logs 表，按 session + chat 保留最近约 1000 条"
+                            : "已关闭：不再写入聊天调试日志";
                     }))
             };
 
@@ -468,8 +480,6 @@ public sealed partial class DeskWindow
     {
         var snapshot = _model.Snapshot();
         var now = DateTimeOffset.Now;
-        var notes = new List<string>();
-        var anyEnabled = false;
 
         foreach (var (pid, state) in _tabByPid)
         {
@@ -486,14 +496,11 @@ public sealed partial class DeskWindow
 
             if (!enabled) continue;
 
-            anyEnabled = true;
-
             var idle = !conversation.HasInflight && !conversation.Waiting;
 
             IReadOnlyList<BeadsIssue> ready = [];
-            string? readyError = null;
 
-            if (idle) ready = BeadsReady.Query(instance.Cwd, out readyError);
+            if (idle) ready = BeadsReady.Query(instance.Cwd, out _);
 
             var lastRole = conversation.Messages.Count > 0 ? conversation.Messages[^1].Role : null;
 
@@ -521,20 +528,6 @@ public sealed partial class DeskWindow
                 SafeRefresh();
             }
 
-            var suffix = readyError is null ? "" : $"（bds：{Shorten(readyError, 40)}）";
-            notes.Add(Shorten($"{instance.Label} {decision.Reason}{suffix}", 60));
-        }
-
-        var line = notes.Count > 0
-            ? "自动继续：开 · " + string.Join(" · ", notes.Take(2))
-            : anyEnabled
-                ? "自动继续：开（没有可驱动的实例）"
-                : "自动继续：关（按会话设置）";
-
-        if (line != _autoLine)
-        {
-            _autoLine = line;
-            RequestInvalidate();
         }
     }
 

@@ -34,7 +34,7 @@ public sealed partial class DeskWindow
             Ui.Box("desk-toolbar-meta",
                 Ui.Txt(_status, "desk-toolbar-meta-text"),
                 Ui.Txt("·", "desk-toolbar-meta-text"),
-                Ui.Txt(_autoLine, "desk-toolbar-meta-text"),
+                Ui.Txt(_chatLogCountLine, "desk-toolbar-meta-text"),
                 Ui.Txt("·", "desk-toolbar-meta-text"),
                 Ui.Txt(_hostLine, "desk-toolbar-meta-text"),
                 Ui.Txt("·", "desk-toolbar-meta-text"),

@@ -69,6 +69,9 @@ public sealed class DeskSettings
     /// <summary>每 1 分钟清空一次回收站（永久删除）。缺省关。</summary>
     public bool EmptyRecycleBin { get; private set; }
 
+    /// <summary>把聊天消息写入 BLite 调试日志表。缺省关。</summary>
+    public bool WriteChatLog { get; private set; }
+
     /// <summary>切换「空闲时自动继续」。</summary>
     public void SetAutoContinue(bool enabled)
     {
@@ -94,6 +97,13 @@ public sealed class DeskSettings
     public void SetEmptyRecycleBin(bool enabled)
     {
         EmptyRecycleBin = enabled;
+        Save();
+    }
+
+    /// <summary>切换「写聊天调试日志到 BLite」。</summary>
+    public void SetWriteChatLog(bool enabled)
+    {
+        WriteChatLog = enabled;
         Save();
     }
 
@@ -195,6 +205,12 @@ public sealed class DeskSettings
                 EmptyRecycleBin = emptyRecycleBin.ValueKind == JsonValueKind.True;
             }
 
+            if (root.TryGetProperty("writeChatLog", out var writeChatLog))
+            {
+                // 缺省 false：调试日志默认不落盘。
+                WriteChatLog = writeChatLog.ValueKind == JsonValueKind.True;
+            }
+
             string result;
 
             if (root.TryGetProperty("displayName", out var node) &&
@@ -238,7 +254,8 @@ public sealed class DeskSettings
                 autoContinue = AutoContinue,
                 hideReasoningFromRemote = HideReasoningFromRemote,
                 preventSleep = PreventSleep,
-                emptyRecycleBin = EmptyRecycleBin
+                emptyRecycleBin = EmptyRecycleBin,
+                writeChatLog = WriteChatLog
             };
 
             File.WriteAllText(_file, JsonSerializer.Serialize(payload, Json));

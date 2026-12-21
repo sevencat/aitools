@@ -78,6 +78,7 @@ public sealed partial class DeskWindow : IDisposable
     private IDisposable? _scanTimer;
     private IDisposable? _autoTimer;
     private IDisposable? _recycleTimer;
+    private IDisposable? _logCountTimer;
     private bool _started;
     private bool _disposed;
     private bool _refreshing;
@@ -97,7 +98,7 @@ public sealed partial class DeskWindow : IDisposable
     private string _hostButtonText = "启动";
     private string _relayButtonText = "连中继";
     private string _status = "启动中…";
-    private string _autoLine = "自动继续：关";
+    private string _chatLogCountLine = "调试日志：0 条";
     private string _nameHint = "";
     private string _nameValue = "";
 
@@ -133,7 +134,9 @@ public sealed partial class DeskWindow : IDisposable
         _started = true;
 
         SyncInstances();
+        _sessionSettings.ChatLogEnabled = _settings.WriteChatLog;
         AppLog.Run("session-settings", () => _sessionSettings.LoadAsync());
+        _sessionSettings.StartChatLogWorker();
 
         _tickTimer = Ui.Every(250, SafeRefresh);
         _scanTimer = Ui.Every(3000, () => AppLog.Run("scan", () =>
@@ -142,6 +145,7 @@ public sealed partial class DeskWindow : IDisposable
             return Task.CompletedTask;
         }));
         _autoTimer = Ui.Every(5000, () => AppLog.Run("auto-continue", AutoContinueTickAsync));
+        _logCountTimer = Ui.Every(5000, () => AppLog.Run("chat-log-count", RefreshChatLogCountAsync));
         _recycleTimer = Ui.Every(60000, () => AppLog.Run("recycle-bin", EmptyRecycleBinTickAsync));
 
         if (_settings.AutoStart) AppLog.Run("auto-start", AutoStartHostAsync);
@@ -162,6 +166,7 @@ public sealed partial class DeskWindow : IDisposable
             _tickTimer?.Dispose();
             _scanTimer?.Dispose();
             _autoTimer?.Dispose();
+            _logCountTimer?.Dispose();
             _recycleTimer?.Dispose();
             _sessionSettings.Dispose();
 
@@ -186,8 +191,21 @@ public sealed partial class DeskWindow : IDisposable
         _tickTimer?.Dispose();
         _scanTimer?.Dispose();
         _autoTimer?.Dispose();
+        _logCountTimer?.Dispose();
         _recycleTimer?.Dispose();
         _sessionSettings.Dispose();
+    }
+
+    private async Task RefreshChatLogCountAsync()
+    {
+        var count = await _sessionSettings.CountAllChatLogsAsync().ConfigureAwait(false);
+        var line = $"调试日志：{count} 条";
+
+        if (line != _chatLogCountLine)
+        {
+            _chatLogCountLine = line;
+            RequestInvalidate();
+        }
     }
 
     private async Task EmptyRecycleBinTickAsync()
